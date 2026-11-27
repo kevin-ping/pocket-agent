@@ -85,7 +85,9 @@ enum Mode {
 
 enum Msg {
     AudioChunk(Vec<i16>, u32, Instant),
-    WakeResult(u64, bool),
+    /// Turn, result, latency in ms, whether PA's audio was playing when the window was taken,
+    /// loudest 100 ms frame RMS of the submitted window.
+    WakeResult(u64, Result<crate::voice::sherpa_wake::WakeCheckResult, String>, u64, bool, f64),
     Ready(u64, bool, Duration),
     SttResult(Result<SttResult, String>),
     SpeakerRejected(f32),
@@ -306,6 +308,8 @@ fn worker_loop(
     let mut silence_run_ms: u64 = 0;
     let mut accumulated_speech_ms: u64 = 0;
     let mut listening_idle_ms: u64 = 0;
+    // When the current Listening turn began (start, cue end, reply end).
+    let mut no_progress_since = Instant::now();
     // Active idle deadline — uses silence_timeout_s from user settings.
     let mut current_idle_target_ms: u64 = silence_timeout_s * 1000;
     // Rolling EMA of RMS during quiet Listening — adapts threshold to room noise.
@@ -314,6 +318,8 @@ fn worker_loop(
     let mut wake_window = crate::voice::wake_window::WakeWindow::default();
     let mut wake_epoch: u64 = 0;
     let mut wake_pending = false;
+    // Interruption checks of the current Speaking turn (None outside Speaking).
+    let mut barge_stats: Option<BargeStats> = None;
     let mut ready_id = READY_ID.fetch_add(1, Ordering::Relaxed) + 1;
     let mut accept_after = Instant::now();
     let mut ready_since = Instant::now();
@@ -400,6 +406,21 @@ fn worker_loop(
 
                 match mode {
                     Mode::Listening => {
+                        // Hard cap: sound that keeps going without ever becoming
+                        // text (TV, birds, other speakers) cannot hold the
+                        // conversation open. Reset only by a recognised turn.
+                        // An utterance being recorded is never cut: it ends at
+                        // MAX_UTTERANCE_S at the latest and is transcribed first.
+                        if accumulated_speech_ms == 0
+                            && no_progress_since.elapsed() >= no_progress_limit(silence_timeout_s)
+                        {
+                            let _ = app.emit("conversation-ended", ());
+                            eprintln!(
+                                "[conv] no recognised utterance for {}s, ending",
+                                no_progress_limit(silence_timeout_s).as_secs()
+                            );
+                            break;
+                        }
                         if is_speech {
                             listening_speech_run_ms =
                                 listening_speech_run_ms.saturating_add(chunk_ms);
@@ -424,11 +445,17 @@ fn worker_loop(
                         }
 
                         if is_speech {
+                            if accumulated_speech_ms == 0 {
+                                // The frontend counts down how long this utterance may run.
+                                let _ = app.emit(
+                                    "conv-utterance-start",
+                                    (MAX_UTTERANCE_S * 1000.0) as u64,
+                                );
+                            }
                             utter_buf.extend_from_slice(&mono);
                             utter_sr = sr;
                             accumulated_speech_ms += chunk_ms;
                             silence_run_ms = 0;
-                            listening_idle_ms = 0;
                         } else {
                             // Quiet chunk outside an active utterance — feed the
                             // noise-floor EMA so we adapt to the room's baseline.
@@ -463,6 +490,10 @@ fn worker_loop(
                                     spawn_transcribe(flushed, utter_sr, tx.clone(), owner_gate.clone());
                                 }
                             } else {
+                                // Only true silence counts toward the idle
+                                // timeout. Sounds do not reset it, and neither
+                                // does an empty or rejected result: it restarts
+                                // only when a new Listening turn begins.
                                 listening_idle_ms += chunk_ms;
                                 if listening_idle_ms >= current_idle_target_ms {
                                     let _ = app.emit("conversation-ended", ());
@@ -484,19 +515,37 @@ fn worker_loop(
                         listening_speech_peak_rms = 0.0;
                     }
                     Mode::Speaking => {
+                        let playing = crate::commands::chat::local_audio_playing();
+                        // Recorded before the window push so window offsets line up with mic.wav.
+                        if let Some(audio) = barge_stats.as_mut().and_then(|s| s.audio.as_mut()) {
+                            audio.write_mic(&mono, sr);
+                        }
+                        if let (Some(stats), true) = (barge_stats.as_mut(), playing) {
+                            stats.playing_ms += chunk_ms;
+                        }
                         if barge_in_enabled {
                             if let Some(window) = wake_window.push(&mono, sr, !wake_pending) {
                                 wake_pending = true;
+                                let peak_rms = crate::voice::wake_window::peak_frame_rms(&window, sr as usize / 10);
+                                let dump = barge_stats
+                                    .as_mut()
+                                    .and_then(|s| s.audio.as_mut())
+                                    .map(|a| a.window(window.len()));
                                 let tx = tx.clone();
                                 let epoch = wake_epoch;
                                 std::thread::spawn(move || {
-                                    let matched = crate::voice::sherpa_wake::check_interrupt_wake(
+                                    let started = Instant::now();
+                                    let result = crate::voice::sherpa_wake::check_interrupt_wake(
                                         &window,
                                         sr,
                                         wake_threshold,
-                                    )
-                                    .unwrap_or(false);
-                                    let _ = tx.send(Msg::WakeResult(epoch, matched));
+                                        dump.as_ref().map(|d| d.wav.as_path()),
+                                    );
+                                    let latency_ms = started.elapsed().as_millis() as u64;
+                                    if let Some(d) = &dump {
+                                        d.append_row(&result, peak_rms, playing, latency_ms);
+                                    }
+                                    let _ = tx.send(Msg::WakeResult(epoch, result, latency_ms, playing, peak_rms));
                                 });
                             }
                         }
@@ -538,7 +587,15 @@ fn worker_loop(
                     }
                     mode = Mode::Speaking;
                     wake_epoch = wake_epoch.wrapping_add(1);
+                    if let Some(stats) = barge_stats.take() {
+                        stats.finish(wake_window.gated, false);
+                    }
                     wake_window.clear();
+                    if barge_in_enabled {
+                        let mut stats = BargeStats::new(wake_epoch);
+                        stats.audio = BargeAudio::start(wake_epoch);
+                        barge_stats = Some(stats);
+                    }
                     in_speech_burst = false;
                     emit_state("speaking");
                 } else {
@@ -556,10 +613,8 @@ fn worker_loop(
                         let _ = app.emit("conversation-ended", ());
                         break;
                     }
-                    // Go back to Listening with shorter idle deadline.
+                    // Back to Listening; the idle clock keeps running.
                     mode = Mode::Listening;
-                    listening_idle_ms = 0;
-                    current_idle_target_ms = silence_timeout_s * 1000;
                     silence_run_ms = 0;
                     accumulated_speech_ms = 0;
                     utter_buf.clear();
@@ -575,8 +630,22 @@ fn worker_loop(
                     let _ = app.emit("conversation-ended", ());
                     break;
                 }
-                // Not counted as an empty STT result and the idle clock keeps
-                // running, so a silent owner still times out normally.
+                // Counts as an empty result (user decision 2026-11-27): noise
+                // and other speakers end the conversation like empty STT does.
+                // The idle clock keeps running.
+                consecutive_empty_stt += 1;
+                eprintln!(
+                    "[conv] rejected counts as empty ({}/{})",
+                    consecutive_empty_stt, MAX_CONSECUTIVE_EMPTY_STT
+                );
+                if consecutive_empty_stt >= MAX_CONSECUTIVE_EMPTY_STT {
+                    eprintln!(
+                        "[conv] {} consecutive empty or rejected results, ending conversation",
+                        consecutive_empty_stt
+                    );
+                    let _ = app.emit("conversation-ended", ());
+                    break;
+                }
                 mode = Mode::Listening;
                 silence_run_ms = 0;
                 accumulated_speech_ms = 0;
@@ -585,10 +654,21 @@ fn worker_loop(
                 emit_state("listening");
             }
 
-            Ok(Msg::WakeResult(epoch, matched)) => {
+            Ok(Msg::WakeResult(epoch, result, latency_ms, playing, peak_rms)) => {
                 wake_pending = false;
-                if mode != Mode::Speaking || epoch != wake_epoch || !matched {
+                if mode != Mode::Speaking || epoch != wake_epoch {
                     continue;
+                }
+                // Errors fail closed (no interruption) but are always logged.
+                let matched = match (&result, barge_stats.as_mut()) {
+                    (_, None) => false,
+                    (r, Some(stats)) => stats.record(r, latency_ms, wake_threshold, playing, peak_rms),
+                };
+                if !matched {
+                    continue;
+                }
+                if let Some(stats) = barge_stats.take() {
+                    stats.finish(wake_window.gated, true);
                 }
                 crate::commands::chat::stop_audio_queue("barge-in wake");
                 mode = Mode::Acknowledging;
@@ -621,6 +701,7 @@ fn worker_loop(
                 accept_after = Instant::now() + ready_delay;
                 mode = Mode::Listening;
                 listening_idle_ms = 0;
+                no_progress_since = Instant::now();
                 utter_buf.clear();
                 accumulated_speech_ms = 0;
                 silence_run_ms = 0;
@@ -637,10 +718,14 @@ fn worker_loop(
                     continue;
                 }
                 wake_epoch = wake_epoch.wrapping_add(1);
+                if let Some(stats) = barge_stats.take() {
+                    stats.finish(wake_window.gated, false);
+                }
                 wake_window.clear();
                 mode = Mode::Listening;
                 accept_after = Instant::now() + Duration::from_millis(150);
                 listening_idle_ms = 0;
+                no_progress_since = Instant::now();
                 current_idle_target_ms = silence_timeout_s * 1000;
                 silence_run_ms = 0;
                 utter_buf.clear();
@@ -654,8 +739,223 @@ fn worker_loop(
         }
     }
 
+    if let Some(stats) = barge_stats.take() {
+        stats.finish(wake_window.gated, false);
+    }
     stop_streaming_capture(stream_handle);
     eprintln!("[conv] worker exit");
+}
+
+/// Wake-phrase interruption checks during one Speaking turn. Keyword hits,
+/// errors and a summary when the turn ends go to stderr and to
+/// `~/.pocket-agent/logs/barge-in.log`; plain misses are only counted.
+struct BargeStats {
+    turn: u64,
+    started: Instant,
+    checks: u32,
+    /// Checks of windows taken while PA's audio was playing on this computer.
+    checks_playing: u32,
+    /// Time PA's audio was actually playing (the rest is waiting for Hermes/TTS).
+    playing_ms: u64,
+    keyword_hits: u32,
+    speaker_rejects: u32,
+    errors: u32,
+    max_latency_ms: u64,
+    /// Diagnostics recording for this turn (None in tests or if the folder can't be made).
+    audio: Option<BargeAudio>,
+}
+
+impl BargeStats {
+    fn new(turn: u64) -> Self {
+        BargeStats {
+            turn,
+            started: Instant::now(),
+            checks: 0,
+            checks_playing: 0,
+            playing_ms: 0,
+            keyword_hits: 0,
+            speaker_rejects: 0,
+            errors: 0,
+            max_latency_ms: 0,
+            audio: None,
+        }
+    }
+
+    /// Count one check; true when it should interrupt.
+    fn record(
+        &mut self,
+        result: &Result<crate::voice::sherpa_wake::WakeCheckResult, String>,
+        latency_ms: u64,
+        threshold: f32,
+        playing: bool,
+        peak_rms: f64,
+    ) -> bool {
+        self.checks += 1;
+        if playing {
+            self.checks_playing += 1;
+        }
+        self.max_latency_ms = self.max_latency_ms.max(latency_ms);
+        match result {
+            Err(e) => {
+                self.errors += 1;
+                barge_log(&format!("[conv] barge-in error: {e} latency={latency_ms}ms"));
+                false
+            }
+            Ok(r) if !r.keyword_match => {
+                // KWS returns no text on a miss; log the window's loudness so
+                // missed attempts can be told apart from silence.
+                barge_log(&format!(
+                    "[conv] barge-in miss: peak_rms={peak_rms:.4} latency={latency_ms}ms playing={playing}"
+                ));
+                false
+            }
+            Ok(r) => {
+                self.keyword_hits += 1;
+                barge_log(&format!(
+                    "[conv] barge-in check: kw=\"{}\" speaker_match={} score={:.2} threshold={:.2} peak_rms={:.4} latency={}ms playing={}",
+                    r.keyword_text, r.speaker_match, r.score, threshold, peak_rms, latency_ms, playing
+                ));
+                let interrupts = r.interrupts();
+                if !interrupts {
+                    self.speaker_rejects += 1;
+                }
+                interrupts
+            }
+        }
+    }
+
+    fn finish(self, gated: u32, interrupted: bool) {
+        barge_log(&format!(
+            "[conv] barge-in summary: turn={} speaking={:.1}s playing={:.1}s checks={} checks_playing={} too_quiet={} keyword_hits={} speaker_rejects={} errors={} max_latency={}ms interrupted={}",
+            self.turn,
+            self.started.elapsed().as_secs_f32(),
+            self.playing_ms as f32 / 1000.0,
+            self.checks,
+            self.checks_playing,
+            gated,
+            self.keyword_hits,
+            self.speaker_rejects,
+            self.errors,
+            self.max_latency_ms,
+            interrupted
+        ));
+    }
+}
+
+/// Diagnostics: the mic during one Speaking turn (`mic.wav`, device rate) plus
+/// every submitted window exactly as sent to KWS (`wNNN.wav`, 16 kHz) and
+/// `windows.tsv` locating each window in mic.wav, under
+/// `~/.pocket-agent/logs/barge-audio/<time>-turn<N>/`. Keeps the newest turns.
+struct BargeAudio {
+    dir: std::path::PathBuf,
+    mic: Option<hound::WavWriter<std::io::BufWriter<std::fs::File>>>,
+    mic_sr: u32,
+    written: u64,
+    windows: u32,
+}
+
+struct BargeWindowDump {
+    wav: std::path::PathBuf,
+    tsv: std::path::PathBuf,
+    row: String,
+}
+
+impl BargeAudio {
+    const KEEP_TURNS: usize = 10;
+
+    fn start(turn: u64) -> Option<Self> {
+        let root = dirs::home_dir()?.join(".pocket-agent").join("logs").join("barge-audio");
+        std::fs::create_dir_all(&root).ok()?;
+        // Folder names start with the time, so name order is age order.
+        let mut old: Vec<_> = std::fs::read_dir(&root).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        old.sort();
+        let excess = (old.len() + 1).saturating_sub(Self::KEEP_TURNS);
+        for path in old.into_iter().take(excess) {
+            let _ = std::fs::remove_dir_all(path);
+        }
+        let dir = root.join(format!("{}-turn{}", chrono::Local::now().format("%Y%m%d-%H%M%S"), turn));
+        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::write(
+            dir.join("windows.tsv"),
+            "index\tstart_sample\tend_sample\tmic_sr\tpeak_rms\tplaying\tresult\tlatency_ms\n",
+        )
+        .ok()?;
+        Some(BargeAudio { dir, mic: None, mic_sr: 0, written: 0, windows: 0 })
+    }
+
+    fn write_mic(&mut self, samples: &[i16], sr: u32) {
+        if self.written == 0 && self.mic.is_none() {
+            let spec = hound::WavSpec { channels: 1, sample_rate: sr, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+            self.mic = hound::WavWriter::create(self.dir.join("mic.wav"), spec).ok();
+            self.mic_sr = sr;
+        }
+        if sr != self.mic_sr {
+            return;
+        }
+        if let Some(w) = self.mic.as_mut() {
+            for &s in samples {
+                let _ = w.write_sample(s);
+            }
+        }
+        self.written += samples.len() as u64;
+    }
+
+    /// The window just taken ends at the newest mic sample.
+    fn window(&mut self, len: usize) -> BargeWindowDump {
+        let index = self.windows;
+        self.windows += 1;
+        let end = self.written;
+        BargeWindowDump {
+            wav: self.dir.join(format!("w{index:03}.wav")),
+            tsv: self.dir.join("windows.tsv"),
+            row: format!("{index}\t{}\t{end}\t{}", end.saturating_sub(len as u64), self.mic_sr),
+        }
+    }
+}
+
+impl BargeWindowDump {
+    fn append_row(
+        &self,
+        result: &Result<crate::voice::sherpa_wake::WakeCheckResult, String>,
+        peak_rms: f64,
+        playing: bool,
+        latency_ms: u64,
+    ) {
+        use std::io::Write;
+        let outcome = match result {
+            Ok(r) if r.interrupts() => "hit",
+            Ok(r) if r.keyword_match => "speaker_reject",
+            Ok(_) => "miss",
+            Err(_) => "error",
+        };
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&self.tsv) {
+            let _ = writeln!(f, "{}\t{peak_rms:.4}\t{playing}\t{outcome}\t{latency_ms}", self.row);
+        }
+    }
+}
+
+fn barge_log(line: &str) {
+    eprintln!("{line}");
+    #[cfg(not(test))]
+    append_barge_log(line);
+}
+
+#[cfg(not(test))]
+fn append_barge_log(line: &str) {
+    use std::io::Write;
+    const MAX_BYTES: u64 = 1024 * 1024;
+    let Some(dir) = dirs::home_dir().map(|h| h.join(".pocket-agent").join("logs")) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("barge-in.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_BYTES) {
+        let _ = std::fs::rename(&path, dir.join("barge-in.log.1"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        let _ = writeln!(f, "{ts} {line}");
+    }
 }
 
 /// The owner's sample for the current audio source, and the threshold, when
@@ -770,6 +1070,12 @@ fn should_flush(silence_run_ms: u64, pause_tolerance_ms: u64, total_secs: f32) -
     silence_run_ms >= pause_tolerance_ms || total_secs >= MAX_UTTERANCE_S
 }
 
+/// Longest a Listening turn may go without a recognised utterance, silence or
+/// not: three idle timeouts, at least 20 s.
+fn no_progress_limit(silence_timeout_s: u64) -> Duration {
+    Duration::from_secs(silence_timeout_s.saturating_mul(3).max(20))
+}
+
 fn rms_i16(samples: &[i16]) -> f32 {
     if samples.is_empty() {
         return 0.0;
@@ -802,5 +1108,33 @@ mod tests {
     #[test]
     fn flushes_at_max_utterance_length() {
         assert!(should_flush(0, 2500, MAX_UTTERANCE_S));
+    }
+
+    #[test]
+    fn no_progress_limit_is_three_idle_timeouts_at_least_20s() {
+        assert_eq!(no_progress_limit(5), Duration::from_secs(20));
+        assert_eq!(no_progress_limit(10), Duration::from_secs(30));
+    }
+
+    fn check(keyword: bool, speaker: bool) -> Result<crate::voice::sherpa_wake::WakeCheckResult, String> {
+        Ok(crate::voice::sherpa_wake::WakeCheckResult {
+            keyword_match: keyword,
+            speaker_match: speaker,
+            keyword_text: if keyword { "pocky pocky".into() } else { String::new() },
+            score: 0.3,
+        })
+    }
+
+    #[test]
+    fn barge_stats_count_every_outcome_and_only_full_matches_interrupt() {
+        let mut stats = BargeStats::new(1);
+        assert!(!stats.record(&check(false, false), 30, 0.4, true, 0.02));
+        assert!(!stats.record(&check(true, false), 45, 0.4, true, 0.02));
+        assert!(!stats.record(&Err("503".into()), 10, 0.4, false, 0.02));
+        assert!(stats.record(&check(true, true), 20, 0.4, false, 0.02));
+        assert_eq!(
+            (stats.checks, stats.checks_playing, stats.keyword_hits, stats.speaker_rejects, stats.errors, stats.max_latency_ms),
+            (4, 2, 2, 1, 1, 45)
+        );
     }
 }

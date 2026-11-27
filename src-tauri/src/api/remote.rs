@@ -54,6 +54,7 @@ pub const UI_EVENTS: &[&str] = &[
     "chat-status-audio-playing", "chat-stream", "chat-stream-end", "chat-stream-error",
     "chat-thinking", "chat-thinking-start", "chat-tool-call", "computer-approval",
     "computer-approval-clear", "computer-control-error", "conv-speech-detected",
+    "conv-utterance-start",
     "conversation-barge-in", "conversation-ended", "conversation-ready-prompt",
     "conversation-state", "fn-key-down", "fn-key-up", "settings-changed", "stt-error",
     "stt-result", "subagent-delivered", "venv-setup-done", "venv-setup-error",

@@ -246,6 +246,14 @@ fn play_on_phone(prep: &PreparedAudio) {
 /// Stop the pipeline and reset queue counter. Called on fn-key press and barge-in.
 pub fn audio_generation() -> u64 { AUDIO_GENERATION.load(Ordering::SeqCst) }
 
+/// Whether a sentence is playing on this computer's speakers right now.
+pub fn local_audio_playing() -> bool {
+    current_audio_sink()
+        .lock()
+        .map(|current| current.as_ref().is_some_and(|sink| !sink.empty()))
+        .unwrap_or(false)
+}
+
 /// `reason` names the caller so every stop in the log can be traced.
 pub fn stop_audio_queue(reason: &str) {
     eprintln!("[AUDIO] stop requested ({})", reason);

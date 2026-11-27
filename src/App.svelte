@@ -120,6 +120,8 @@
   let spiritPhase = 0;
   let audioLevel = 0;
   let audioLevelTimer: ReturnType<typeof setInterval> | null = null;
+  // Counts down how long the utterance being recorded may still run.
+  let utteranceTimer: ReturnType<typeof setInterval> | null = null;
   let firstStreamDelta = false;
   let lastSpeakingHadAudio = true;
   let avatarEmotion: string | null = null;
@@ -294,6 +296,23 @@
 
   function voiceListeningText(): string {
     return `🎤 ${ui().voiceListening}`;
+  }
+
+  function stopUtteranceCountdown() {
+    if (utteranceTimer) { clearInterval(utteranceTimer); utteranceTimer = null; }
+  }
+
+  // The backend sends the utterance anyway when this runs out.
+  function startUtteranceCountdown(maxMs: number) {
+    stopUtteranceCountdown();
+    const endAt = Date.now() + maxMs;
+    const tick = () => {
+      const left = Math.max(0, Math.ceil((endAt - Date.now()) / 1000));
+      chatStore.setVoiceStatus(`🎤 ${ui().voiceListeningLeft(left)}`);
+      if (left === 0) stopUtteranceCountdown();
+    };
+    tick();
+    utteranceTimer = setInterval(tick, 250);
   }
 
   function clearBridgeFallbackTimer() {
@@ -1063,6 +1082,7 @@
       listen<string>('conversation-state', (e) => {
         const s = e.payload as 'listening' | 'transcribing' | 'speaking';
         debugState('conversation-state', { state: s });
+        stopUtteranceCountdown();
         if (!conversationActive) return;
         if (s === 'listening') {
           chatStore.setVoiceStatus(voiceListeningText());
@@ -1083,8 +1103,12 @@
           chatStore.setVoiceStatus(null);
         }
       }),
+      listen<number>('conv-utterance-start', (e) => {
+        if (conversationActive) startUtteranceCountdown(e.payload);
+      }),
       listen('conversation-ended', () => {
         debugState('conversation-ended');
+        stopUtteranceCountdown();
         conversationActive = false;
         ++conversationCueEpoch;
         promptAudio?.pause();
@@ -1144,7 +1168,11 @@
         try {
           // Explicit remote stop completes (or visibly fails) before accepting a
           // new command. Local generations/sink were already stopped in Rust.
-          if (interruptedReply) await invoke('discard_pending_turn');
+          // A failed remote cancel is shown by the backend (computer-control-error)
+          // and must not end the conversation: the user already stopped PA locally.
+          if (interruptedReply) {
+            try { await invoke('discard_pending_turn'); } catch (error) { console.error('[conversation] discard failed', error); }
+          }
           if (!conversationActive || epoch !== conversationCueEpoch) return;
           let acknowledged = false;
           await playReadyCue(async (readyDelayMs) => {
@@ -1364,6 +1392,7 @@
   });
 
   onDestroy(() => {
+    stopUtteranceCountdown();
     if (idleWipeTimer) clearTimeout(idleWipeTimer);
     unlisten.forEach((fn) => fn());
     if (audioLevelTimer) clearInterval(audioLevelTimer);

@@ -419,6 +419,8 @@ export interface ConversationLabels {
   bargeInToggle: string;
   bargeInHint: string;
   voiceListening: string;
+  /** Seconds left before the current utterance is sent automatically. */
+  voiceListeningLeft: (seconds: number) => string;
   /** First-launch venv bootstrap header, e.g. "🛠 语音环境准备中…" */
   voiceSetupInstalling: string;
   /** Per-phase label for setup detail */
@@ -533,6 +535,7 @@ export const CONVERSATION_LABELS: Record<LangKey, ConversationLabels> = {
     bargeInToggle: '允许打断回答',
     bargeInHint: '麦克风听到持续声音就会打断AI回复。数值越大，需要越大声才能打断。笔记本内置麦克风建议 0.04；台式机/外接音箱建议 0.06~0.08；如果频繁误触发请调高。',
     voiceListening: '听着…',
+    voiceListeningLeft: (n) => `听着… 这句还能说 ${n} 秒`,
     voiceSetupInstalling: '🛠 语音环境准备中（首次启动约 3-10 分钟）',
     voiceSetupPhase: (p) => p === 'creating-venv' ? '创建虚拟环境' : p === 'upgrading-pip' ? '升级 pip' : p === 'installing-deps' ? '下载安装依赖' : p === 'starting-service' ? '启动语音服务(首次需下载语音模型)' : p,
     voiceSetupNotReady: '语音环境准备中，请稍候…',
@@ -629,6 +632,7 @@ export const CONVERSATION_LABELS: Record<LangKey, ConversationLabels> = {
     bargeInToggle: 'Allow Interrupting Response',
     bargeInHint: 'Sustained sound above this threshold interrupts AI speech. Higher = harder to interrupt. Laptop built-in mic: 0.04. Desktop / external speakers: 0.06–0.08. Raise if false triggers occur.',
     voiceListening: 'Listening…',
+    voiceListeningLeft: (n) => `Listening… ${n}s left for this sentence`,
     voiceSetupInstalling: '🛠 Setting up voice environment (first launch, 3-10 min)',
     voiceSetupPhase: (p) => p === 'creating-venv' ? 'creating virtualenv' : p === 'upgrading-pip' ? 'upgrading pip' : p === 'installing-deps' ? 'downloading dependencies' : p === 'starting-service' ? 'starting voice service (first run downloads speech models)' : p,
     voiceSetupNotReady: 'Voice setup in progress, please wait…',
@@ -725,6 +729,7 @@ export const CONVERSATION_LABELS: Record<LangKey, ConversationLabels> = {
     bargeInToggle: '割り込み許可',
     bargeInHint: 'マイクが一定以上の音を検出するとAIの発話を中断します。数値が大きいほど中断しにくくなります。ノートPC内蔵マイク：0.04、デスクトップ/外部スピーカー：0.06〜0.08。誤検出が多い場合は上げてください。',
     voiceListening: '聞いています…',
+    voiceListeningLeft: (n) => `聞いています… この文はあと ${n} 秒`,
     voiceSetupInstalling: '🛠 音声環境を準備中（初回起動：3-10 分）',
     voiceSetupPhase: (p) => p === 'creating-venv' ? '仮想環境を作成中' : p === 'upgrading-pip' ? 'pip をアップグレード中' : p === 'installing-deps' ? '依存関係をダウンロード中' : p === 'starting-service' ? '音声サービスを起動中(初回は音声モデルをダウンロード)' : p,
     voiceSetupNotReady: '音声環境を準備中です。お待ちください…',
@@ -821,6 +826,7 @@ export const CONVERSATION_LABELS: Record<LangKey, ConversationLabels> = {
     bargeInToggle: '인터럽트 허용',
     bargeInHint: '마이크가 일정 이상의 소리를 감지하면 AI 응답을 중단합니다. 숫자가 클수록 중단하기 어렵습니다. 노트북 내장 마이크: 0.04, 데스크톱/외부 스피커: 0.06~0.08. 오탐지가 잦으면 값을 올리세요.',
     voiceListening: '듣는 중…',
+    voiceListeningLeft: (n) => `듣는 중… 이 문장은 ${n}초 남음`,
     voiceSetupInstalling: '🛠 음성 환경 준비 중 (첫 실행, 3-10분)',
     voiceSetupPhase: (p) => p === 'creating-venv' ? '가상 환경 생성 중' : p === 'upgrading-pip' ? 'pip 업그레이드 중' : p === 'installing-deps' ? '의존성 다운로드 중' : p === 'starting-service' ? '음성 서비스 시작 중(첫 실행 시 음성 모델 다운로드)' : p,
     voiceSetupNotReady: '음성 환경을 준비 중입니다. 잠시 기다려주세요…',
@@ -917,6 +923,7 @@ export const CONVERSATION_LABELS: Record<LangKey, ConversationLabels> = {
     bargeInToggle: 'Autoriser l\'interruption',
     bargeInHint: 'Un son soutenu au-dessus de ce seuil interrompt la réponse IA. Plus élevé = plus difficile d\'interrompre. Micro intégré : 0.04. Enceintes externes : 0.06–0.08. Augmentez en cas de faux déclenchements.',
     voiceListening: 'À l\'écoute…',
+    voiceListeningLeft: (n) => `À l'écoute… encore ${n} s pour cette phrase`,
     voiceSetupInstalling: '🛠 Préparation de l\'environnement vocal (premier lancement, 3-10 min)',
     voiceSetupPhase: (p) => p === 'creating-venv' ? 'création de l\'environnement virtuel' : p === 'upgrading-pip' ? 'mise à jour de pip' : p === 'installing-deps' ? 'téléchargement des dépendances' : p === 'starting-service' ? 'démarrage du service vocal (le premier lancement télécharge les modèles)' : p,
     voiceSetupNotReady: 'Préparation en cours, veuillez patienter…',
@@ -1013,6 +1020,7 @@ export const CONVERSATION_LABELS: Record<LangKey, ConversationLabels> = {
     bargeInToggle: 'Unterbrechung erlauben',
     bargeInHint: 'Anhaltender Schall über diesem Schwellenwert unterbricht die AI-Antwort. Höher = schwerer zu unterbrechen. Laptop-Mikro: 0.04. Desktop/externe Lautsprecher: 0.06–0.08. Bei Fehlauslösungen erhöhen.',
     voiceListening: 'Höre zu…',
+    voiceListeningLeft: (n) => `Höre zu… noch ${n} s für diesen Satz`,
     voiceSetupInstalling: '🛠 Sprachumgebung wird eingerichtet (Erststart, 3-10 Min)',
     voiceSetupPhase: (p) => p === 'creating-venv' ? 'erstelle virtuelle Umgebung' : p === 'upgrading-pip' ? 'aktualisiere pip' : p === 'installing-deps' ? 'lade Abhängigkeiten' : p === 'starting-service' ? 'starte Sprachdienst (beim ersten Start werden Sprachmodelle geladen)' : p,
     voiceSetupNotReady: 'Sprachumgebung wird vorbereitet, bitte warten…',
@@ -1109,6 +1117,7 @@ export const CONVERSATION_LABELS: Record<LangKey, ConversationLabels> = {
     bargeInToggle: 'Permitir interrumpir',
     bargeInHint: 'Un sonido sostenido por encima de este umbral interrumpe la respuesta de la IA. Más alto = más difícil interrumpir. Micrófono integrado: 0.04. Altavoces externos: 0.06–0.08. Aumente si hay falsos disparos.',
     voiceListening: 'Escuchando…',
+    voiceListeningLeft: (n) => `Escuchando… quedan ${n} s para esta frase`,
     voiceSetupInstalling: '🛠 Configurando entorno de voz (primer arranque, 3-10 min)',
     voiceSetupPhase: (p) => p === 'creating-venv' ? 'creando entorno virtual' : p === 'upgrading-pip' ? 'actualizando pip' : p === 'installing-deps' ? 'descargando dependencias' : p === 'starting-service' ? 'iniciando el servicio de voz (la primera vez descarga los modelos)' : p,
     voiceSetupNotReady: 'Entorno de voz en preparación, por favor espera…',
