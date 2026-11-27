@@ -512,6 +512,7 @@
   async function armWakeListenerIfEnabled() {
     const s = get(settingsStore);
     if (!s.wake_word_enabled) return;
+    if (!appReady) return;
     const epoch = wakeEpoch;
     if (wakeArmInFlightEpoch === epoch) return;
     wakeArmInFlightEpoch = epoch;
@@ -1330,6 +1331,12 @@
   // updates the main PA runtime without requiring a restart.
   let prevWakeEnabled = false;
   let unsubSettings: (() => void) | null = null;
+  // Set on app-ready. Before it, :8651 may still be a server left by an
+  // earlier PA that is about to be replaced: a listener opened there dies with
+  // it, so arming waits and app-ready arms instead.
+  let appReady = false;
+  // Own handle: setupListeners() replaces the `unlisten` array.
+  let unlistenAppReady: UnlistenFn | null = null;
 
   onMount(async () => {
 // 启动音效 + 窗口显示：后端所有服务就绪后才显示窗口并播放声效
@@ -1348,17 +1355,25 @@
       }
     };
     // 先查状态：如果后端已经 ready，直接播放；否则监听事件
-    const ready = await invoke<boolean>('is_app_ready');
-    if (ready) {
+    const onAppReady = (arm: boolean) => {
+      if (appReady) return;
+      appReady = true;
       playStartSound();
+      // Wake waits for this (see appReady). The arm at the end of onMount
+      // covers readiness found during mount, once settings are loaded.
+      if (arm) armWakeListenerIfEnabled();
+    };
+    if (await invoke<boolean>('is_app_ready')) {
+      onAppReady(false);
     } else {
-      listen('app-ready', () => {
-        playStartSound();
-        // stt-server is only now healthy. The arm at the end of onMount may
-        // have burned its retry budget before /kws/session could answer —
-        // first run installs the venv, which takes minutes.
-        armWakeListenerIfEnabled();
-      }).catch(console.error);
+      // app-ready is emitted once: subscribe first, then ask again, so an
+      // event fired before the subscription existed is not lost.
+      try {
+        unlistenAppReady = await listen('app-ready', () => onAppReady(true));
+      } catch (e) {
+        console.error(e);
+      }
+      if (await invoke<boolean>('is_app_ready')) onAppReady(false);
     }
     // Phone attached or left: Rust stopped wake on the old source; listen on the new one.
     listen('audio-source-changed', () => armWakeListenerIfEnabled()).catch(console.error);
@@ -1392,6 +1407,7 @@
   });
 
   onDestroy(() => {
+    unlistenAppReady?.();
     stopUtteranceCountdown();
     if (idleWipeTimer) clearTimeout(idleWipeTimer);
     unlisten.forEach((fn) => fn());
