@@ -823,7 +823,7 @@ async def kws_audio(sid: str, request: Request, sequence: int = 0):
 
 
 @app.post("/kws/check")
-async def kws_check(file: UploadFile = File(...), config: str = Form(...)):
+async def kws_check(file: UploadFile = File(...), config: str = Form(...), starts_ms: str = Form("0")):
     blob = await file.read()
     samples, sr = _read_wav_bytes(blob)
     if sr != 16000 or len(samples) > 160000:
@@ -832,11 +832,14 @@ async def kws_check(file: UploadFile = File(...), config: str = Form(...)):
         parsed = json.loads(config)
     except ValueError:
         raise HTTPException(status_code=422, detail="Invalid wake configuration")
-    sid = await _kws_call(kws.create, parsed)
+    # Comma-separated start offsets in ms (barge-in sends several; see wake_kws.check).
     try:
-        return await _kws_call(kws.feed, sid, samples, 0, True)
-    finally:
-        kws.close(sid)
+        starts = [int(x) for x in starts_ms.split(",")]
+    except ValueError:
+        starts = []
+    if not 1 <= len(starts) <= 8 or any(not 0 <= s <= 2500 for s in starts):
+        raise HTTPException(status_code=422, detail="Invalid start offsets")
+    return await _kws_call(kws.check, parsed, samples, starts)
 
 
 @app.post("/wake/check")

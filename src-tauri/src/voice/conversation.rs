@@ -516,10 +516,6 @@ fn worker_loop(
                     }
                     Mode::Speaking => {
                         let playing = crate::commands::chat::local_audio_playing();
-                        // Recorded before the window push so window offsets line up with mic.wav.
-                        if let Some(audio) = barge_stats.as_mut().and_then(|s| s.audio.as_mut()) {
-                            audio.write_mic(&mono, sr);
-                        }
                         if let (Some(stats), true) = (barge_stats.as_mut(), playing) {
                             stats.playing_ms += chunk_ms;
                         }
@@ -527,10 +523,6 @@ fn worker_loop(
                             if let Some(window) = wake_window.push(&mono, sr, !wake_pending) {
                                 wake_pending = true;
                                 let peak_rms = crate::voice::wake_window::peak_frame_rms(&window, sr as usize / 10);
-                                let dump = barge_stats
-                                    .as_mut()
-                                    .and_then(|s| s.audio.as_mut())
-                                    .map(|a| a.window(window.len()));
                                 let tx = tx.clone();
                                 let epoch = wake_epoch;
                                 std::thread::spawn(move || {
@@ -539,12 +531,8 @@ fn worker_loop(
                                         &window,
                                         sr,
                                         wake_threshold,
-                                        dump.as_ref().map(|d| d.wav.as_path()),
                                     );
                                     let latency_ms = started.elapsed().as_millis() as u64;
-                                    if let Some(d) = &dump {
-                                        d.append_row(&result, peak_rms, playing, latency_ms);
-                                    }
                                     let _ = tx.send(Msg::WakeResult(epoch, result, latency_ms, playing, peak_rms));
                                 });
                             }
@@ -592,9 +580,7 @@ fn worker_loop(
                     }
                     wake_window.clear();
                     if barge_in_enabled {
-                        let mut stats = BargeStats::new(wake_epoch);
-                        stats.audio = BargeAudio::start(wake_epoch);
-                        barge_stats = Some(stats);
+                        barge_stats = Some(BargeStats::new(wake_epoch));
                     }
                     in_speech_burst = false;
                     emit_state("speaking");
@@ -761,8 +747,6 @@ struct BargeStats {
     speaker_rejects: u32,
     errors: u32,
     max_latency_ms: u64,
-    /// Diagnostics recording for this turn (None in tests or if the folder can't be made).
-    audio: Option<BargeAudio>,
 }
 
 impl BargeStats {
@@ -777,7 +761,6 @@ impl BargeStats {
             speaker_rejects: 0,
             errors: 0,
             max_latency_ms: 0,
-            audio: None,
         }
     }
 
@@ -812,8 +795,8 @@ impl BargeStats {
             Ok(r) => {
                 self.keyword_hits += 1;
                 barge_log(&format!(
-                    "[conv] barge-in check: kw=\"{}\" speaker_match={} score={:.2} threshold={:.2} peak_rms={:.4} latency={}ms playing={}",
-                    r.keyword_text, r.speaker_match, r.score, threshold, peak_rms, latency_ms, playing
+                    "[conv] barge-in check: kw=\"{}\" speaker_match={} score={:.2} threshold={:.2} start={}ms peak_rms={:.4} latency={}ms playing={}",
+                    r.keyword_text, r.speaker_match, r.score, threshold, r.start_ms, peak_rms, latency_ms, playing
                 ));
                 let interrupts = r.interrupts();
                 if !interrupts {
@@ -839,98 +822,6 @@ impl BargeStats {
             self.max_latency_ms,
             interrupted
         ));
-    }
-}
-
-/// Diagnostics: the mic during one Speaking turn (`mic.wav`, device rate) plus
-/// every submitted window exactly as sent to KWS (`wNNN.wav`, 16 kHz) and
-/// `windows.tsv` locating each window in mic.wav, under
-/// `~/.pocket-agent/logs/barge-audio/<time>-turn<N>/`. Keeps the newest turns.
-struct BargeAudio {
-    dir: std::path::PathBuf,
-    mic: Option<hound::WavWriter<std::io::BufWriter<std::fs::File>>>,
-    mic_sr: u32,
-    written: u64,
-    windows: u32,
-}
-
-struct BargeWindowDump {
-    wav: std::path::PathBuf,
-    tsv: std::path::PathBuf,
-    row: String,
-}
-
-impl BargeAudio {
-    const KEEP_TURNS: usize = 10;
-
-    fn start(turn: u64) -> Option<Self> {
-        let root = dirs::home_dir()?.join(".pocket-agent").join("logs").join("barge-audio");
-        std::fs::create_dir_all(&root).ok()?;
-        // Folder names start with the time, so name order is age order.
-        let mut old: Vec<_> = std::fs::read_dir(&root).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-        old.sort();
-        let excess = (old.len() + 1).saturating_sub(Self::KEEP_TURNS);
-        for path in old.into_iter().take(excess) {
-            let _ = std::fs::remove_dir_all(path);
-        }
-        let dir = root.join(format!("{}-turn{}", chrono::Local::now().format("%Y%m%d-%H%M%S"), turn));
-        std::fs::create_dir_all(&dir).ok()?;
-        std::fs::write(
-            dir.join("windows.tsv"),
-            "index\tstart_sample\tend_sample\tmic_sr\tpeak_rms\tplaying\tresult\tlatency_ms\n",
-        )
-        .ok()?;
-        Some(BargeAudio { dir, mic: None, mic_sr: 0, written: 0, windows: 0 })
-    }
-
-    fn write_mic(&mut self, samples: &[i16], sr: u32) {
-        if self.written == 0 && self.mic.is_none() {
-            let spec = hound::WavSpec { channels: 1, sample_rate: sr, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
-            self.mic = hound::WavWriter::create(self.dir.join("mic.wav"), spec).ok();
-            self.mic_sr = sr;
-        }
-        if sr != self.mic_sr {
-            return;
-        }
-        if let Some(w) = self.mic.as_mut() {
-            for &s in samples {
-                let _ = w.write_sample(s);
-            }
-        }
-        self.written += samples.len() as u64;
-    }
-
-    /// The window just taken ends at the newest mic sample.
-    fn window(&mut self, len: usize) -> BargeWindowDump {
-        let index = self.windows;
-        self.windows += 1;
-        let end = self.written;
-        BargeWindowDump {
-            wav: self.dir.join(format!("w{index:03}.wav")),
-            tsv: self.dir.join("windows.tsv"),
-            row: format!("{index}\t{}\t{end}\t{}", end.saturating_sub(len as u64), self.mic_sr),
-        }
-    }
-}
-
-impl BargeWindowDump {
-    fn append_row(
-        &self,
-        result: &Result<crate::voice::sherpa_wake::WakeCheckResult, String>,
-        peak_rms: f64,
-        playing: bool,
-        latency_ms: u64,
-    ) {
-        use std::io::Write;
-        let outcome = match result {
-            Ok(r) if r.interrupts() => "hit",
-            Ok(r) if r.keyword_match => "speaker_reject",
-            Ok(_) => "miss",
-            Err(_) => "error",
-        };
-        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&self.tsv) {
-            let _ = writeln!(f, "{}\t{peak_rms:.4}\t{playing}\t{outcome}\t{latency_ms}", self.row);
-        }
     }
 }
 
@@ -1122,6 +1013,7 @@ mod tests {
             speaker_match: speaker,
             keyword_text: if keyword { "pocky pocky".into() } else { String::new() },
             score: 0.3,
+            start_ms: 0,
         })
     }
 

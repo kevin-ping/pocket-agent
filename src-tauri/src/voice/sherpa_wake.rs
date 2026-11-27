@@ -439,18 +439,7 @@ fn wake_http_worker_loop(
         let mut sequence = 0u64;
         let mut was_paused = false;
         let mut last_sent = std::time::Instant::now();
-        // Diagnostics: one line every 10 s so dead stretches are visible.
-        let mut diag_since = std::time::Instant::now();
-        let (mut diag_blocks, mut diag_max_ms, mut diag_paused_loops) = (0u32, 0u128, 0u32);
         while !stop_flag.load(Ordering::Acquire) {
-            if diag_since.elapsed() >= Duration::from_secs(10) {
-                eprintln!(
-                    "[wake] alive: blocks={} max_post={}ms paused_loops={} paused_now={}",
-                    diag_blocks, diag_max_ms, diag_paused_loops, WAKE_PAUSED.load(Ordering::Acquire)
-                );
-                diag_since = std::time::Instant::now();
-                (diag_blocks, diag_max_ms, diag_paused_loops) = (0, 0, 0);
-            }
             if stream.is_stale() {
                 // Phone attached or left; the frontend re-arms on the new source.
                 eprintln!("[wake] audio source switched, stopping listener");
@@ -461,7 +450,6 @@ fn wake_http_worker_loop(
             let idle = last_sent.elapsed() > Duration::from_secs(10);
             let gap = overflowed || idle;
             if paused {
-                diag_paused_loops += 1;
                 was_paused = true;
                 pcm.clear();
                 let _ = rx.recv_timeout(Duration::from_millis(READ_TIMEOUT_MS));
@@ -486,12 +474,9 @@ fn wake_http_worker_loop(
             while pcm.len() >= 3200 {
                 let block: Vec<i16> = pcm.drain(..3200).collect();
                 let bytes: Vec<u8> = block.iter().flat_map(|s| s.to_le_bytes()).collect();
-                let post_started = std::time::Instant::now();
                 let v = kws_response(client.post(format!("{}/kws/audio/{}?sequence={}", STT_SERVER_URL, session, sequence))
                     .header("content-type", "application/octet-stream").body(bytes).send())?;
                 sequence += 1;
-                diag_blocks += 1;
-                diag_max_ms = diag_max_ms.max(post_started.elapsed().as_millis());
                 last_sent = std::time::Instant::now();
                 // Never apply results from audio submitted before a stop/pause.
                 if stop_flag.load(Ordering::Acquire) || WAKE_PAUSED.load(Ordering::Acquire) || overflow.load(Ordering::Acquire) {
@@ -573,7 +558,7 @@ pub fn test_wake_audio(path: &str, config: &crate::commands::config::AppConfig) 
     let samples = Resampler16k::new(spec.sample_rate).process(&downmix_to_mono(&samples, spec.channels));
     // The settings page records the test on this computer's microphone.
     let config = kws_config(config, VoiceSource::Desktop);
-    let v = kws_check_samples(&samples, &config)?;
+    let v = kws_check_samples(&samples, &config, "0")?;
     if v["keyword_match"].as_bool() == Some(true) {
         log_speaker_score(&v, &config, spec.sample_rate);
     }
@@ -589,10 +574,22 @@ fn log_speaker_score(v: &serde_json::Value, config: &serde_json::Value, device_s
     );
 }
 
-fn kws_check_samples(samples: &[i16], config: &serde_json::Value) -> Result<serde_json::Value, String> {
+/// Start offsets (ms) tried for each 3 s interruption window. Over PA's speech
+/// the spotter mostly fires only when the clip starts shortly before the
+/// phrase, so with a single start a fresh phrase at the end of the window was
+/// caught one or two windows (0.8-1.6 s) later. Replays of real windows
+/// (2026-11-27) caught it at the first window in 5 of 8 turns with these starts,
+/// later in none. 0 comes first; a decode is ~20 ms and the first full match
+/// stops the rest.
+const INTERRUPT_STARTS_MS: &str = "0,320,640,960,1280,1600,1920,2240";
+
+fn kws_check_samples(samples: &[i16], config: &serde_json::Value, starts_ms: &str) -> Result<serde_json::Value, String> {
     let part = reqwest::blocking::multipart::Part::bytes(i16_to_wav(samples, TARGET_SR))
         .file_name("wake.wav").mime_str("audio/wav").map_err(|e| e.to_string())?;
-    let form = reqwest::blocking::multipart::Form::new().part("file", part).text("config", config.to_string());
+    let form = reqwest::blocking::multipart::Form::new()
+        .part("file", part)
+        .text("config", config.to_string())
+        .text("starts_ms", starts_ms.to_string());
     kws_response(kws_client(10)?.post(format!("{}/kws/check", STT_SERVER_URL)).multipart(form).send())
 }
 
@@ -602,6 +599,8 @@ pub struct WakeCheckResult {
     pub keyword_match: bool,
     pub keyword_text: String,
     pub score: f64,
+    /// Start offset of the clip that produced this result.
+    pub start_ms: u32,
 }
 
 impl WakeCheckResult {
@@ -614,9 +613,8 @@ impl WakeCheckResult {
 /// closed: generic speech, noise or an unavailable service cannot interrupt.
 /// Speaker verification reduces speaker echo false positives; it is not AEC.
 /// The caller logs the result (conversation.rs keeps per-turn statistics).
-/// `dump`: diagnostics path that receives the exact 16 kHz audio sent to KWS.
-pub fn check_interrupt_wake(samples: &[i16], sr: u32, threshold: f32, dump: Option<&std::path::Path>) -> Result<WakeCheckResult, String> {
-    wake_http_check(samples, sr, 1, threshold, dump)
+pub fn check_interrupt_wake(samples: &[i16], sr: u32, threshold: f32) -> Result<WakeCheckResult, String> {
+    wake_http_check(samples, sr, 1, threshold)
 }
 
 /// Send audio buffer to Python /wake/check endpoint.
@@ -625,22 +623,19 @@ fn wake_http_check(
     device_sr: u32,
     device_ch: u16,
     threshold: f32,
-    dump: Option<&std::path::Path>,
 ) -> Result<WakeCheckResult, String> {
     let config = crate::commands::settings_repository::load()?;
     let mono = downmix_to_mono(raw_samples, device_ch);
     let samples = Resampler16k::new(device_sr).process(&mono);
-    if let Some(path) = dump {
-        let _ = std::fs::write(path, i16_to_wav(&samples, TARGET_SR));
-    }
     let mut config = kws_config(&config, VoiceSource::current());
     config["speaker_threshold"] = serde_json::json!(threshold);
-    let v = kws_check_samples(&samples, &config)?;
+    let v = kws_check_samples(&samples, &config, INTERRUPT_STARTS_MS)?;
     Ok(WakeCheckResult {
         speaker_match: v["speaker_match"].as_bool().unwrap_or(false),
         keyword_match: v["keyword_match"].as_bool().unwrap_or(false),
         keyword_text: v["keyword_text"].as_str().unwrap_or("").to_string(),
         score: v["score"].as_f64().unwrap_or(0.0),
+        start_ms: v["start_ms"].as_u64().unwrap_or(0) as u32,
     })
 }
 

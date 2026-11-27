@@ -59,6 +59,35 @@ class WakeTests(unittest.TestCase):
         r = self.kws.feed(sid, np.ones(16000), 0)
         self.assertTrue(r['keyword_match']); self.assertFalse(r['speaker_match'])
 
+    def fresh_stream_per_start(self):
+        # Each start offset gets a new stream that can decode once.
+        streams = []
+        def create():
+            streams.append(FakeStream()); self.model.ready = True
+            return streams[-1]
+        self.model.create_stream = create
+        return streams
+
+    def test_check_tries_start_offsets_until_one_hits(self):
+        streams = self.fresh_stream_per_start()
+        self.model.get_result = lambda stream: '桃子桃子' if len(streams) >= 2 else ''
+        r = self.kws.check(self.config(), np.ones(48000), [0, 160, 320])
+        self.assertTrue(r['keyword_match'] and r['speaker_match'])
+        self.assertEqual(r['start_ms'], 160)
+        self.assertFalse(self.kws.sessions)
+
+    def test_check_continues_after_a_voiceprint_rejection(self):
+        self.fresh_stream_per_start()
+        self.verify.side_effect = [0.1, 0.8]
+        r = self.kws.check(self.config(), np.ones(48000), [0, 160, 320])
+        self.assertEqual((r['start_ms'], r['speaker_match']), (160, True))
+
+    def test_check_reports_a_rejected_keyword_over_a_miss(self):
+        self.fresh_stream_per_start()
+        self.verify.return_value = 0.1
+        r = self.kws.check(self.config(), np.ones(48000), [0, 160])
+        self.assertTrue(r['keyword_match']); self.assertFalse(r['speaker_match'])
+
     def test_anyone_mode_skips_identity(self):
         sid = self.kws.create(dict(phrase='star start', owner_only=False))
         self.assertTrue(self.kws.feed(sid, np.ones(3200), 0)['speaker_match'])

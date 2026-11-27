@@ -350,6 +350,25 @@ class WakeKws:
                 result = self._decode(s)
             return result
 
+    def check(self, config, samples, starts_ms=(0,)):
+        """One-shot check of a clip. Each start offset decodes the clip from
+        that point in a fresh stream: whether the spotter fires depends on where
+        the clip starts. The first keyword whose speaker also matches wins; a
+        keyword rejected by the voiceprint does not stop the other offsets."""
+        best = None
+        for ms in starts_ms:
+            sid = self.create(config)
+            try:
+                r = self.feed(sid, samples[ms * 16:], 0, True)
+            finally:
+                self.close(sid)
+            r = dict(r, start_ms=ms)
+            if r['keyword_match'] and r['speaker_match']:
+                return r
+            if best is None or (r['keyword_match'] and not best['keyword_match']):
+                best = r
+        return best
+
     def _decode(self, s):
         model, stream, config = s['model'], s['stream'], s['config']
         while model.is_ready(stream):
