@@ -464,12 +464,11 @@ async fn dispatch(app: &AppHandle, client: u64, cmd: &str, a: &Value) -> Result<
         }
         "start_continuous_conversation" => {
             let app = app.clone();
-            let (t, p, s, single, b, w, barge) = (
+            let (t, p, s, single, w, barge) = (
                 arg(a, "silenceTimeoutSecs")?, arg(a, "pauseToleranceMs")?, arg(a, "speechRmsThreshold")?,
-                arg(a, "singleShot")?, arg(a, "bargeInRmsThreshold")?, arg(a, "wakeWordThreshold")?,
-                arg(a, "bargeInEnabled")?,
+                arg(a, "singleShot")?, arg(a, "wakeWordThreshold")?, arg(a, "bargeInEnabled")?,
             );
-            ok(blocking(move || voice::start_continuous_conversation(app, t, p, s, single, b, w, barge)).await??)
+            ok(blocking(move || voice::start_continuous_conversation(app, t, p, s, single, w, barge)).await??)
         }
         "stop_continuous_conversation" => ok(blocking(voice::stop_continuous_conversation).await??),
         "start_wake_word_listening" => ok(voice::start_wake_word_listening(

@@ -512,7 +512,7 @@ English words missing from the model's pronunciation dictionary are split into d
 After a wake word (or hotkey), Pocket Agent can stay in a conversation turn loop instead of requiring a press per utterance:
 
 - **Silence timeout** (`silence_timeout_secs`) — how long a pause ends your turn
-- **Barge-in** (`barge_in_enabled`) — say the wake phrase while the assistant is speaking to interrupt it. Every 0.8 s the last 3 s of microphone audio is checked with `/kws/check` from eight start points (0-2240 ms), because over PA's own voice the keyword spotter mostly fires only when the clip starts shortly before the phrase; the voiceprint check applies as for wake. There is no echo cancellation. Each check, error and a per-reply summary go to `~/.pocket-agent/logs/barge-in.log`. (`barge_in_rms_threshold` is still saved but no longer used.)
+- **Barge-in** (`barge_in_enabled`) — say the wake phrase while the assistant is speaking to interrupt it. Every 0.8 s the last 3 s of microphone audio is checked with `/kws/check` from eight start points (0-2240 ms), because over PA's own voice the keyword spotter mostly fires only when the clip starts shortly before the phrase; the voiceprint check applies as for wake. There is no echo cancellation. Each check, error and a per-reply summary go to `~/.pocket-agent/logs/barge-in.log`.
 
 Settings persist in a local **SQLite** database under `~/.pocket-agent/` (see `src-tauri/src/commands/settings_repository.rs`).
 

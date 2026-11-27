@@ -528,7 +528,6 @@ pub fn validate(config: &AppConfig) -> Result<(), String> {
     if !(3..=10).contains(&config.silence_timeout_secs)
         || !(500..=5000).contains(&config.pause_tolerance_ms)
         || !(0.003..=0.020).contains(&config.speech_rms_threshold)
-        || !(0.02..=0.15).contains(&config.barge_in_rms_threshold)
         || !(0.30..=0.90).contains(&config.wake_word_threshold)
         || !(0.05..=0.90).contains(&config.wake_kws_threshold)
     {

@@ -275,7 +275,6 @@
         silenceTimeoutSecs: cfg.silence_timeout_secs,
         pauseToleranceMs: cfg.pause_tolerance_ms,
         speechRmsThreshold: cfg.speech_rms_threshold,
-        bargeInRmsThreshold: cfg.barge_in_rms_threshold,
         wakeWordThreshold: cfg.wake_word_threshold,
         bargeInEnabled: cfg.barge_in_enabled,
       })
@@ -1001,7 +1000,6 @@
             silenceTimeoutSecs: cfg.silence_timeout_secs,
             pauseToleranceMs: cfg.pause_tolerance_ms,
             speechRmsThreshold: cfg.speech_rms_threshold,
-            bargeInRmsThreshold: cfg.barge_in_rms_threshold,
         wakeWordThreshold: cfg.wake_word_threshold,
             bargeInEnabled: cfg.barge_in_enabled,
             singleShot: true,
