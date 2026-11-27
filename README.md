@@ -105,9 +105,9 @@ that keeps Whisper, Silero VAD, the speaker model and the KWS model loaded:
 | Endpoint | Purpose |
 |---|---|
 | `POST /transcribe` | Whisper transcription (VAD short-circuits silent audio to avoid hallucination) |
-| `POST /vad`, `POST /vad/check` | Silero VAD — speech present? used by the barge-in confirmation gate |
+| `POST /vad`, `POST /vad/check` | Silero VAD — speech present? used to end a hotkey recording after you stop talking |
 | `POST /speaker/embed`, `/speaker/enroll`, `/speaker/train` | voiceprint enrollment and matching |
-| `GET /kws/status`, `POST /kws/install`, `/kws/session`, `/kws/audio/{sid}`, `/kws/check` | sherpa-onnx keyword spotting for the wake word |
+| `GET /kws/status`, `POST /kws/install`, `/kws/session`, `/kws/audio/{sid}`, `/kws/check` | sherpa-onnx keyword spotting for the wake word. `/kws/check` checks one clip; its optional `starts_ms` (1-8 comma-separated offsets, 0-2500 ms) decodes the clip from each start and returns the first full match, with `start_ms` |
 | `GET /kws/pronounce?phrase=…` | What the wake detector would listen for (`text`, `tokens`); read-only |
 | `GET /health` | liveness |
 
@@ -126,7 +126,7 @@ With the wake word enabled there is a second entry point that needs no keypress:
 always-on mic → sherpa-onnx KWS (wake phrase)
               → [optional] speaker verification (owner-only)
               → conversation turn loop (silence timeout ends each turn)
-              → barge-in: sustained RMS + Silero VAD confirmation interrupts TTS
+              → barge-in: wake phrase (+ voiceprint) heard while PA speaks interrupts TTS
 ```
 
 ---
@@ -144,7 +144,7 @@ always-on mic → sherpa-onnx KWS (wake phrase)
 - **Local + SSH hotkey parity** — fn/globe and modifier hotkeys behave consistently whether PA is launched locally or from an SSH session
 - **Wake word (hands-free)** — always-on sherpa-onnx keyword spotting, optionally gated by speaker verification so only your voice triggers it
 - **Continuous conversation** — turn loop with silence-based turn ending; no keypress per utterance
-- **Barge-in** — talk over the assistant to interrupt it; a Silero VAD confirmation gate rejects non-speech noise
+- **Barge-in** — say the wake phrase while the assistant is speaking to interrupt it; other talk and noise do not cut it off
 - **Resident voice service** — Whisper / VAD / speaker / KWS models stay loaded on `:8651`, with a subprocess fallback if it is unreachable
 - **On-demand desktop interaction** — Hermes decides per request whether to act in your visible browser/app via `computer_use`, retrieve in the background, or just talk
 - **Settings center** — SQLite-backed settings UI in its own window
@@ -512,7 +512,7 @@ English words missing from the model's pronunciation dictionary are split into d
 After a wake word (or hotkey), Pocket Agent can stay in a conversation turn loop instead of requiring a press per utterance:
 
 - **Silence timeout** (`silence_timeout_secs`) — how long a pause ends your turn
-- **Barge-in** (`barge_in_enabled`, `barge_in_rms_threshold`) — speak over the assistant to interrupt it. A sustained RMS level arms the interrupt, and a **Silero VAD** second opinion confirms it is speech and not a door slam or keyboard noise. Interrupting a conversation turn additionally requires the wake word, so background talk does not cut the assistant off.
+- **Barge-in** (`barge_in_enabled`) — say the wake phrase while the assistant is speaking to interrupt it. Every 0.8 s the last 3 s of microphone audio is checked with `/kws/check` from eight start points (0-2240 ms), because over PA's own voice the keyword spotter mostly fires only when the clip starts shortly before the phrase; the voiceprint check applies as for wake. There is no echo cancellation. Each check, error and a per-reply summary go to `~/.pocket-agent/logs/barge-in.log`. (`barge_in_rms_threshold` is still saved but no longer used.)
 
 Settings persist in a local **SQLite** database under `~/.pocket-agent/` (see `src-tauri/src/commands/settings_repository.rs`).
 
