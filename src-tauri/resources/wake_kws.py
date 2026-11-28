@@ -184,7 +184,7 @@ def validate_config(config):
         raise ValueError('Invalid wake configuration')
     phrase = validate_phrase(config['phrase'])
     threshold = config.get('kws_threshold', 0.25)
-    speaker_threshold = config.get('speaker_threshold', 0.35)
+    speaker_threshold = config.get('speaker_threshold', 0.40)
     if (not isinstance(threshold, (int, float)) or not math.isfinite(threshold)
             or not 0.05 <= threshold <= 0.9):
         raise ValueError('Invalid keyword threshold')
