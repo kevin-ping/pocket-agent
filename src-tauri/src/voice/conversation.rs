@@ -707,16 +707,17 @@ fn worker_loop(
                     stats.finish(wake_window.gated, false);
                 }
                 wake_window.clear();
-                mode = Mode::Listening;
-                accept_after = Instant::now() + Duration::from_millis(150);
-                listening_idle_ms = 0;
-                no_progress_since = Instant::now();
+                // Same cue as after wake or barge-in, so the user hears that PA
+                // is done and listening; Msg::Ready then switches to Listening.
+                mode = Mode::Acknowledging;
+                ready_since = Instant::now();
                 current_idle_target_ms = silence_timeout_s * 1000;
                 silence_run_ms = 0;
                 utter_buf.clear();
                 accumulated_speech_ms = 0;
                 in_speech_burst = false;
-                emit_state("listening");
+                ready_id = READY_ID.fetch_add(1, Ordering::Relaxed) + 1;
+                let _ = app.emit("conversation-ready-prompt", ready_id);
             }
             Err(RecvTimeoutError::Timeout) => {}
 
