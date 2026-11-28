@@ -866,6 +866,77 @@ fn owner_gate() -> Result<Option<(OwnerSample, f32)>, String> {
 
 type OwnerSample = (crate::voice::sherpa_wake::VoiceSource, std::path::PathBuf);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerDecision {
+    Pass,
+    Reject,
+    Error,
+}
+
+impl OwnerDecision {
+    fn as_str(self) -> &'static str {
+        match self {
+            OwnerDecision::Pass => "pass",
+            OwnerDecision::Reject => "reject",
+            OwnerDecision::Error => "error",
+        }
+    }
+}
+
+fn evaluate_owner_gate(
+    outcome: &Result<crate::voice::sherpa_wake::OwnerScore, String>,
+    threshold: f32,
+) -> OwnerDecision {
+    match outcome {
+        Err(_) => OwnerDecision::Error,
+        // Speech-only score: the voiceprint is enrolled from speech only, and
+        // a clip without speech (trimmed missing) is never the owner.
+        Ok(s) => match s.trimmed {
+            Some(t) if t.is_finite() && threshold.is_finite() && t >= threshold => OwnerDecision::Pass,
+            _ => OwnerDecision::Reject,
+        },
+    }
+}
+
+fn format_owner_gate_log(
+    decision: OwnerDecision,
+    outcome: &Result<crate::voice::sherpa_wake::OwnerScore, String>,
+    threshold: f32,
+    audio_secs: f32,
+    sample_source: &str,
+) -> String {
+    let sanitize = |s: &str| s.replace(['\r', '\n'], " ");
+    let (score_s, trimmed_s, speech_s, err_s) = match outcome {
+        Ok(s) => (
+            format!("{:.3}", s.score),
+            s.trimmed
+                .filter(|v| v.is_finite())
+                .map(|v| format!("{:.3}", v))
+                .unwrap_or_else(|| "-".into()),
+            s.speech_s
+                .filter(|v| v.is_finite())
+                .map(|v| format!("{:.2}s", v))
+                .unwrap_or_else(|| "-".into()),
+            s.trim_error
+                .as_deref()
+                .map(sanitize)
+                .unwrap_or_else(|| "-".into()),
+        ),
+        Err(e) => ("-".into(), "-".into(), "-".into(), sanitize(e)),
+    };
+    format!(
+        "[conv] owner gate: result={} score={} trimmed={} speech={} audio={:.2}s threshold={:.2} sample={} err={}",
+        decision.as_str(),
+        score_s,
+        trimmed_s,
+        speech_s,
+        audio_secs,
+        threshold,
+        sample_source,
+        err_s
+    )
+}
+
 fn spawn_transcribe(
     samples: Vec<i16>,
     sample_rate: u32,
@@ -896,14 +967,20 @@ fn spawn_transcribe(
             };
 
             if let Some((sample, threshold)) = owner_gate {
-                let score = crate::voice::sherpa_wake::owner_similarity(wav_path, &sample)
-                    .unwrap_or_else(|e| {
-                        eprintln!("[conv] speaker check failed: {}", e);
-                        0.0
-                    });
-                if score < threshold {
+                let audio_secs = samples.len() as f32 / sample_rate.max(1) as f32;
+                let outcome = crate::voice::sherpa_wake::owner_similarity(wav_path, &sample);
+                let decision = evaluate_owner_gate(&outcome, threshold);
+                barge_log(&format_owner_gate_log(
+                    decision,
+                    &outcome,
+                    threshold,
+                    audio_secs,
+                    sample.0.as_str(),
+                ));
+                if decision != OwnerDecision::Pass {
                     let _ = std::fs::remove_file(&path);
-                    let _ = tx.send(Msg::SpeakerRejected(score));
+                    let rejected_score = outcome.as_ref().ok().and_then(|s| s.trimmed).unwrap_or(0.0);
+                    let _ = tx.send(Msg::SpeakerRejected(rejected_score));
                     return;
                 }
             }
@@ -1026,6 +1103,61 @@ mod tests {
         assert_eq!(
             (stats.checks, stats.checks_playing, stats.keyword_hits, stats.speaker_rejects, stats.errors, stats.max_latency_ms),
             (4, 2, 2, 1, 1, 45)
+        );
+    }
+
+    fn owner_score(score: f32, trimmed: Option<f32>, speech_s: Option<f32>, trim_error: Option<&str>) -> crate::voice::sherpa_wake::OwnerScore {
+        crate::voice::sherpa_wake::OwnerScore {
+            score,
+            trimmed,
+            speech_s,
+            trim_error: trim_error.map(String::from),
+        }
+    }
+
+    #[test]
+    fn owner_gate_decision_is_fail_closed_and_uses_speech_only_score() {
+        // Pass uses the speech-only score even when the full clip scores low.
+        assert_eq!(
+            evaluate_owner_gate(&Ok(owner_score(0.20, Some(0.50), Some(1.0), None)), 0.50),
+            OwnerDecision::Pass
+        );
+        // Reject on the speech-only score even when the full clip scores high.
+        assert_eq!(
+            evaluate_owner_gate(&Ok(owner_score(0.85, Some(0.49), Some(1.0), None)), 0.50),
+            OwnerDecision::Reject
+        );
+        // No speech (or trimming failed) rejects, whatever the full score.
+        assert_eq!(evaluate_owner_gate(&Ok(owner_score(0.90, None, Some(0.0), None)), 0.50), OwnerDecision::Reject);
+        assert_eq!(
+            evaluate_owner_gate(&Ok(owner_score(0.90, None, None, Some("VAD model not loaded"))), 0.50),
+            OwnerDecision::Reject
+        );
+        // Non-finite score or threshold must reject.
+        assert_eq!(evaluate_owner_gate(&Ok(owner_score(0.9, Some(f32::NAN), None, None)), 0.50), OwnerDecision::Reject);
+        assert_eq!(evaluate_owner_gate(&Ok(owner_score(0.9, Some(f32::INFINITY), None, None)), 0.50), OwnerDecision::Reject);
+        assert_eq!(evaluate_owner_gate(&Ok(owner_score(0.9, Some(0.90), None, None)), f32::NAN), OwnerDecision::Reject);
+        assert_eq!(evaluate_owner_gate(&Ok(owner_score(0.9, Some(0.90), None, None)), f32::INFINITY), OwnerDecision::Reject);
+        // Error outcome fails closed.
+        assert_eq!(evaluate_owner_gate(&Err("embed failed".into()), 0.50), OwnerDecision::Error);
+    }
+
+    #[test]
+    fn owner_gate_log_matches_audit_format() {
+        let pass = Ok(owner_score(0.512, Some(0.43), Some(1.24), None));
+        assert_eq!(
+            format_owner_gate_log(OwnerDecision::Pass, &pass, 0.50, 3.80, "desktop"),
+            "[conv] owner gate: result=pass score=0.512 trimmed=0.430 speech=1.24s audio=3.80s threshold=0.50 sample=desktop err=-"
+        );
+        let no_trim = Ok(owner_score(0.410, None, None, Some("VAD model not loaded")));
+        assert_eq!(
+            format_owner_gate_log(OwnerDecision::Reject, &no_trim, 0.50, 2.50, "phone"),
+            "[conv] owner gate: result=reject score=0.410 trimmed=- speech=- audio=2.50s threshold=0.50 sample=phone err=VAD model not loaded"
+        );
+        let err: Result<crate::voice::sherpa_wake::OwnerScore, String> = Err("dim mismatch".into());
+        assert_eq!(
+            format_owner_gate_log(OwnerDecision::Error, &err, 0.50, 1.00, "desktop"),
+            "[conv] owner gate: result=error score=- trimmed=- speech=- audio=1.00s threshold=0.50 sample=desktop err=dim mismatch"
         );
     }
 }

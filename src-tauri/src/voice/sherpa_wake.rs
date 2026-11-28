@@ -728,9 +728,57 @@ fn wav_duration_from_header(path: &str) -> f32 {
     data_size as f32 / (sample_rate as f32 * bytes_per_frame as f32)
 }
 
+const EMBEDDING_DIM: usize = 192;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OwnerScore {
+    pub score: f32,
+    pub trimmed: Option<f32>,
+    pub speech_s: Option<f32>,
+    pub trim_error: Option<String>,
+}
+
+struct EmbeddingResponse {
+    embedding: Vec<f32>,
+    embedding_trimmed: Option<Vec<f32>>,
+    speech_s: Option<f32>,
+    trim_error: Option<String>,
+}
+
+fn validate_embedding(emb: &[f32], expected_dim: usize, label: &str) -> Result<(), String> {
+    if emb.len() != expected_dim {
+        return Err(format!("{} dim mismatch: {} != {}", label, emb.len(), expected_dim));
+    }
+    if emb.iter().any(|x| !x.is_finite()) {
+        return Err(format!("{} contains non-finite values", label));
+    }
+    let norm_sq: f64 = emb.iter().map(|&x| (x as f64) * (x as f64)).sum();
+    if !norm_sq.is_finite() || norm_sq <= 0.0 {
+        return Err(format!("{} has zero norm", label));
+    }
+    Ok(())
+}
+
+fn decode_embedding_b64(emb_b64: &str, label: &str) -> Result<Vec<f32>, String> {
+    let emb_bytes = base64::engine::general_purpose::STANDARD
+        .decode(emb_b64)
+        .map_err(|e| format!("{} base64 decode failed: {}", label, e))?;
+    if emb_bytes.len() % 4 != 0 {
+        return Err(format!("{} byte length {} not divisible by 4", label, emb_bytes.len()));
+    }
+    Ok(emb_bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect())
+}
+
 /// Extract speaker embedding via HTTP to the Python STT server.
 /// Bypasses the native sherpa-onnx C API which has an ORT version mismatch on macOS 12.
 fn extract_embedding_http(wav_path: &str) -> Result<Vec<f32>, String> {
+    extract_embedding_http_with_trimmed(wav_path, false).map(|r| r.embedding)
+}
+
+fn extract_embedding_http_with_trimmed(wav_path: &str, trimmed: bool) -> Result<EmbeddingResponse, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()
@@ -750,7 +798,10 @@ fn extract_embedding_http(wav_path: &str) -> Result<Vec<f32>, String> {
         .mime_str("audio/wav")
         .map_err(|e| format!("mime error: {}", e))?;
 
-    let form = reqwest::blocking::multipart::Form::new().part("file", part);
+    let mut form = reqwest::blocking::multipart::Form::new().part("file", part);
+    if trimmed {
+        form = form.text("trimmed", "1");
+    }
 
     let resp = client
         .post(format!("{}/speaker/embed", STT_SERVER_URL))
@@ -768,16 +819,29 @@ fn extract_embedding_http(wav_path: &str) -> Result<Vec<f32>, String> {
         .map_err(|e| format!("解析 JSON 失败: {}", e))?;
 
     let emb_b64 = v["embedding"].as_str().ok_or("missing embedding field")?;
-    let emb_bytes = base64::engine::general_purpose::STANDARD
-        .decode(emb_b64)
-        .map_err(|e| format!("base64 decode failed: {}", e))?;
+    let embedding = decode_embedding_b64(emb_b64, "embedding")?;
 
-    let embedding: Vec<f32> = emb_bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
+    let mut trim_error = v["trim_error"].as_str().map(String::from);
+    let embedding_trimmed = match v["embedding_trimmed"].as_str() {
+        Some(b64) => match decode_embedding_b64(b64, "embedding_trimmed") {
+            Ok(vec) => Some(vec),
+            Err(e) => {
+                if trim_error.is_none() {
+                    trim_error = Some(e);
+                }
+                None
+            }
+        },
+        None => None,
+    };
+    let speech_s = v["speech_s"].as_f64().map(|x| x as f32).filter(|x| x.is_finite());
 
-    Ok(embedding)
+    Ok(EmbeddingResponse {
+        embedding,
+        embedding_trimmed,
+        speech_s,
+        trim_error,
+    })
 }
 
 /// Enroll voice identity; explicit KWS settings define the wake phrase.
@@ -822,7 +886,13 @@ pub fn enroll_speaker(name: &str, wav_path: &str, source: VoiceSource) -> Result
         let status = resp.status();
         let body = resp.text().unwrap_or_default();
         eprintln!("[sherpa] enroll server returned {}: {}", status, body);
-        return Err(wake_error("voiceprint_enroll_failed", serde_json::json!({})));
+        // 503: speech detection is down, so recording again cannot help.
+        let code = if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            "wake_service_unavailable"
+        } else {
+            "voiceprint_enroll_failed"
+        };
+        return Err(wake_error(code, serde_json::json!({})));
     }
 
     let _v: serde_json::Value = resp.json()
@@ -941,10 +1011,62 @@ pub fn remove_wake_word(name: &str, word: &str) -> Vec<String> {
 
 fn read_voiceprint(path: &std::path::Path) -> Result<Vec<f32>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("voiceprint {}: {}", path.display(), e))?;
-    Ok(bytes
+    if bytes.len() % 4 != 0 {
+        return Err(format!(
+            "voiceprint {} byte length {} not divisible by 4",
+            path.display(),
+            bytes.len()
+        ));
+    }
+    let emb: Vec<f32> = bytes
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect())
+        .collect();
+    validate_embedding(&emb, EMBEDDING_DIM, "voiceprint")?;
+    Ok(emb)
+}
+
+fn score_owner_embeddings(
+    ref_emb: &[f32],
+    full_emb: &[f32],
+    trimmed_emb: Option<&[f32]>,
+    speech_s: Option<f32>,
+    mut trim_error: Option<String>,
+) -> Result<OwnerScore, String> {
+    validate_embedding(ref_emb, EMBEDDING_DIM, "voiceprint")?;
+    validate_embedding(full_emb, ref_emb.len(), "embedding")?;
+    let score = cosine_similarity(full_emb, ref_emb);
+    if !score.is_finite() {
+        return Err("non-finite cosine similarity".into());
+    }
+    let trimmed = match trimmed_emb {
+        Some(t_emb) => match validate_embedding(t_emb, ref_emb.len(), "embedding_trimmed") {
+            Ok(()) => {
+                let t = cosine_similarity(t_emb, ref_emb);
+                if t.is_finite() {
+                    Some(t)
+                } else {
+                    if trim_error.is_none() {
+                        trim_error = Some("non-finite trimmed cosine similarity".into());
+                    }
+                    None
+                }
+            }
+            Err(e) => {
+                if trim_error.is_none() {
+                    trim_error = Some(e);
+                }
+                None
+            }
+        },
+        None => None,
+    };
+    Ok(OwnerScore {
+        score,
+        trimmed,
+        speech_s,
+        trim_error,
+    })
 }
 
 /// Cosine similarity between a WAV and each of one speaker's samples, from a
@@ -959,16 +1081,28 @@ pub fn owner_scores(wav_path: &str, speaker: &str) -> Result<Vec<(VoiceSource, f
     for (source, path) in paths {
         refs.push((source, read_voiceprint(&path)?));
     }
-    let probe = extract_embedding_http(wav_path)?;
+    // Speech only, like the conversation gate: a clip without speech scores 0.
+    let Some(probe) = extract_embedding_http_with_trimmed(wav_path, true)?.embedding_trimmed else {
+        return Ok(refs.iter().map(|(source, _)| (*source, 0.0)).collect());
+    };
+    validate_embedding(&probe, EMBEDDING_DIM, "embedding")?;
     Ok(refs.iter().map(|(source, emb)| (*source, cosine_similarity(&probe, emb))).collect())
 }
 
 /// Cosine similarity between a WAV and one sample chosen by effective_voiceprint.
-pub fn owner_similarity(wav_path: &str, sample: &(VoiceSource, std::path::PathBuf)) -> Result<f32, String> {
+/// Requests full-clip and VAD-trimmed embeddings; the gate decides on the trimmed one.
+pub fn owner_similarity(wav_path: &str, sample: &(VoiceSource, std::path::PathBuf)) -> Result<OwnerScore, String> {
     let ref_emb = read_voiceprint(&sample.1)?;
-    let score = cosine_similarity(&extract_embedding_http(wav_path)?, &ref_emb);
-    eprintln!("[voice] speaker score ({} sample)={:.3}", sample.0.as_str(), score);
-    Ok(score)
+    let resp = extract_embedding_http_with_trimmed(wav_path, true)?;
+    let result = score_owner_embeddings(
+        &ref_emb,
+        &resp.embedding,
+        resp.embedding_trimmed.as_deref(),
+        resp.speech_s,
+        resp.trim_error,
+    )?;
+    eprintln!("[voice] speaker score ({} sample)={:.3}", sample.0.as_str(), result.score);
+    Ok(result)
 }
 
 /// A speaker's samples with when each was recorded.
@@ -1196,6 +1330,78 @@ mod tests {
         assert!(owner_similarity("/nonexistent.wav", &gone).is_err());
         assert!(owner_scores("/nonexistent.wav", "../etc").is_err());
         assert!(owner_scores("/nonexistent.wav", "zz_missing_owner_test_7f3a").is_err());
+    }
+
+    #[test]
+    fn score_owner_embeddings_rejects_invalid_probe_and_ref() {
+        let valid = vec![1.0f32; EMBEDDING_DIM];
+
+        // Happy path: full + trimmed
+        let mut trimmed_vec = vec![1.0f32; EMBEDDING_DIM];
+        trimmed_vec[0] = -1.0;
+        let ok = score_owner_embeddings(&valid, &valid, Some(&trimmed_vec), Some(1.2), None).unwrap();
+        assert!((ok.score - 1.0).abs() < 1e-5);
+        assert!(ok.trimmed.unwrap() < 1.0);
+        assert_eq!(ok.speech_s, Some(1.2));
+        assert!(ok.trim_error.is_none());
+
+        // Invalid probe: NaN, +Inf, wrong dim, zero vector
+        let mut nan_emb = valid.clone();
+        nan_emb[3] = f32::NAN;
+        assert!(score_owner_embeddings(&valid, &nan_emb, None, None, None).is_err());
+
+        let mut inf_emb = valid.clone();
+        inf_emb[5] = f32::INFINITY;
+        assert!(score_owner_embeddings(&valid, &inf_emb, None, None, None).is_err());
+
+        let short_emb = vec![1.0f32; EMBEDDING_DIM - 1];
+        assert!(score_owner_embeddings(&valid, &short_emb, None, None, None).is_err());
+
+        let zero_emb = vec![0.0f32; EMBEDDING_DIM];
+        assert!(score_owner_embeddings(&valid, &zero_emb, None, None, None).is_err());
+
+        // Invalid ref: NaN, +Inf, wrong dim, zero vector
+        assert!(score_owner_embeddings(&nan_emb, &valid, None, None, None).is_err());
+        assert!(score_owner_embeddings(&inf_emb, &valid, None, None, None).is_err());
+        assert!(score_owner_embeddings(&short_emb, &valid, None, None, None).is_err());
+        assert!(score_owner_embeddings(&zero_emb, &valid, None, None, None).is_err());
+
+        // Invalid trimmed does NOT fail full score; records trim_error instead.
+        let degraded = score_owner_embeddings(&valid, &valid, Some(&nan_emb), Some(0.8), None).unwrap();
+        assert!((degraded.score - 1.0).abs() < 1e-5);
+        assert!(degraded.trimmed.is_none());
+        assert!(degraded.trim_error.as_deref().unwrap_or("").contains("non-finite"));
+    }
+
+    #[test]
+    fn read_voiceprint_rejects_non_finite_wrong_dim_and_zero_files() {
+        let dir = temp_voiceprints("validate-vp");
+        let write_f32 = |name: &str, vals: &[f32]| {
+            let p = dir.join(name);
+            let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+
+        let ok_path = write_f32("ok.bin", &vec![1.0f32; EMBEDDING_DIM]);
+        assert!(read_voiceprint(&ok_path).is_ok());
+
+        let mut nan_vals = vec![1.0f32; EMBEDDING_DIM];
+        nan_vals[0] = f32::NAN;
+        assert!(read_voiceprint(&write_f32("nan.bin", &nan_vals)).is_err());
+
+        let mut inf_vals = vec![1.0f32; EMBEDDING_DIM];
+        inf_vals[0] = f32::INFINITY;
+        assert!(read_voiceprint(&write_f32("inf.bin", &inf_vals)).is_err());
+
+        assert!(read_voiceprint(&write_f32("zero.bin", &vec![0.0f32; EMBEDDING_DIM])).is_err());
+        assert!(read_voiceprint(&write_f32("short.bin", &vec![1.0f32; 64])).is_err());
+
+        let bad_bytes = dir.join("odd.bin");
+        std::fs::write(&bad_bytes, b"123").unwrap();
+        assert!(read_voiceprint(&bad_bytes).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn temp_voiceprints(tag: &str) -> std::path::PathBuf {
