@@ -30,6 +30,8 @@
 
   // ─── Drag (avatar only) ───
   function handleAvatarDragStart(e: MouseEvent) {
+    // Left button only: a right-click drag swallows the contextmenu (settings).
+    if (e.button !== 0) return;
     const target = e.target as HTMLElement;
     if (target.closest('button, input, select, [role="textbox"]')) return;
     appWindow?.startDragging();

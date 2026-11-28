@@ -578,7 +578,7 @@ pub fn open_settings_window(app: AppHandle) -> Result<(), String> {
         Err(error) => serde_json::json!({ "error": error }),
     };
     let bootstrap_json = serde_json::to_string(&bootstrap).map_err(|e| e.to_string())?;
-    WebviewWindowBuilder::new(&app, "settings", WebviewUrl::App("settings.html".into()))
+    let window = WebviewWindowBuilder::new(&app, "settings", WebviewUrl::App("settings.html".into()))
         .initialization_script(format!(
             "window.__PA_SETTINGS_BOOTSTRAP__ = {bootstrap_json};"
         ))
@@ -590,6 +590,9 @@ pub fn open_settings_window(app: AppHandle) -> Result<(), String> {
         .center()
         .build()
         .map_err(|e| e.to_string())?;
+    // build() only orders the window front within PA; set_focus() also
+    // activates the app, otherwise the first open lands behind other apps.
+    window.set_focus().map_err(|e| e.to_string())?;
     Ok(())
 }
 

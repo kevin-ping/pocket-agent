@@ -86,7 +86,9 @@
 
   let active = $state<Section>('general');
   let local = $state<AppSettings | null>(bootstrap?.config ? { ...SETTINGS_DEFAULTS, ...bootstrap.config } : null);
-  let baseline = $state(bootstrap?.config ? JSON.stringify(bootstrap.config) : '');
+  // Stringify the merged copy, not bootstrap.config: Rust's json! sorts keys
+  // alphabetically, so the raw snapshot never string-matches `local`.
+  let baseline = $state(local ? JSON.stringify(local) : '');
   let loading = $state(!bootstrap);
   let saving = $state(false);
   let notice = $state('');
