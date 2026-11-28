@@ -85,7 +85,9 @@ enum Mode {
 
 enum Msg {
     AudioChunk(Vec<i16>, u32, Instant),
-    WakeResult(u64, bool),
+    /// Turn, result, latency in ms, whether PA's audio was playing when the window was taken,
+    /// loudest 100 ms frame RMS of the submitted window.
+    WakeResult(u64, Result<crate::voice::sherpa_wake::WakeCheckResult, String>, u64, bool, f64),
     Ready(u64, bool, Duration),
     SttResult(Result<SttResult, String>),
     SpeakerRejected(f32),
@@ -142,7 +144,6 @@ pub fn start_conversation(
     pause_tolerance_ms: Option<u64>,
     speech_rms_threshold: Option<f32>,
     single_shot: Option<bool>,
-    _barge_in_rms_threshold: Option<f32>,
     wake_word_threshold: Option<f32>,
     barge_in_enabled: Option<bool>,
 ) -> Result<(), String> {
@@ -153,6 +154,9 @@ pub fn start_conversation(
         return Err("conversation already active".into());
     }
 
+    // The gate picks a sample for the current source; checked again once the
+    // capture has started (see below).
+    let gate_epoch = crate::voice::remote::source_epoch();
     let owner_gate = match owner_gate() {
         Ok(gate) => gate,
         Err(e) => {
@@ -199,6 +203,13 @@ pub fn start_conversation(
             return Err(format!("streaming capture failed: {}", e));
         }
     };
+    // A switch between the gate and the capture would start a live session
+    // on the new source with the old source's sample.
+    if crate::voice::remote::source_epoch() != gate_epoch {
+        stop_streaming_capture(stream_handle);
+        ACTIVE.store(false, Ordering::Release);
+        return Err("音频源刚刚切换，请重试".into());
+    }
 
     // Reserve a fresh generation id; the worker uses it to scope its cleanup so a
     // late-exiting old worker can't clobber the slot of a newly-started session.
@@ -217,7 +228,7 @@ pub fn start_conversation(
     let speech_threshold = speech_rms_threshold
         .unwrap_or(SPEECH_RMS_THRESHOLD)
         .clamp(0.003, 0.030);
-    let wake_threshold = wake_word_threshold.unwrap_or(0.5).clamp(0.1, 1.0);
+    let wake_threshold = wake_word_threshold.unwrap_or(0.40).clamp(0.1, 1.0);
     let app_clone = app.clone();
 
     std::thread::Builder::new()
@@ -283,7 +294,7 @@ fn worker_loop(
     single_shot: bool,
     wake_threshold: f32,
     barge_in_enabled: bool,
-    owner_gate: Option<(String, f32)>,
+    owner_gate: Option<(OwnerSample, f32)>,
 ) {
     let device_channels = stream_handle.channels.max(1);
     let mut mode = if single_shot {
@@ -296,6 +307,8 @@ fn worker_loop(
     let mut silence_run_ms: u64 = 0;
     let mut accumulated_speech_ms: u64 = 0;
     let mut listening_idle_ms: u64 = 0;
+    // When the current Listening turn began (start, cue end, reply end).
+    let mut no_progress_since = Instant::now();
     // Active idle deadline — uses silence_timeout_s from user settings.
     let mut current_idle_target_ms: u64 = silence_timeout_s * 1000;
     // Rolling EMA of RMS during quiet Listening — adapts threshold to room noise.
@@ -304,6 +317,8 @@ fn worker_loop(
     let mut wake_window = crate::voice::wake_window::WakeWindow::default();
     let mut wake_epoch: u64 = 0;
     let mut wake_pending = false;
+    // Interruption checks of the current Speaking turn (None outside Speaking).
+    let mut barge_stats: Option<BargeStats> = None;
     let mut ready_id = READY_ID.fetch_add(1, Ordering::Relaxed) + 1;
     let mut accept_after = Instant::now();
     let mut ready_since = Instant::now();
@@ -390,6 +405,21 @@ fn worker_loop(
 
                 match mode {
                     Mode::Listening => {
+                        // Hard cap: sound that keeps going without ever becoming
+                        // text (TV, birds, other speakers) cannot hold the
+                        // conversation open. Reset only by a recognised turn.
+                        // An utterance being recorded is never cut: it ends at
+                        // MAX_UTTERANCE_S at the latest and is transcribed first.
+                        if accumulated_speech_ms == 0
+                            && no_progress_since.elapsed() >= no_progress_limit(silence_timeout_s)
+                        {
+                            let _ = app.emit("conversation-ended", ());
+                            eprintln!(
+                                "[conv] no recognised utterance for {}s, ending",
+                                no_progress_limit(silence_timeout_s).as_secs()
+                            );
+                            break;
+                        }
                         if is_speech {
                             listening_speech_run_ms =
                                 listening_speech_run_ms.saturating_add(chunk_ms);
@@ -414,11 +444,17 @@ fn worker_loop(
                         }
 
                         if is_speech {
+                            if accumulated_speech_ms == 0 {
+                                // The frontend counts down how long this utterance may run.
+                                let _ = app.emit(
+                                    "conv-utterance-start",
+                                    (MAX_UTTERANCE_S * 1000.0) as u64,
+                                );
+                            }
                             utter_buf.extend_from_slice(&mono);
                             utter_sr = sr;
                             accumulated_speech_ms += chunk_ms;
                             silence_run_ms = 0;
-                            listening_idle_ms = 0;
                         } else {
                             // Quiet chunk outside an active utterance — feed the
                             // noise-floor EMA so we adapt to the room's baseline.
@@ -453,6 +489,10 @@ fn worker_loop(
                                     spawn_transcribe(flushed, utter_sr, tx.clone(), owner_gate.clone());
                                 }
                             } else {
+                                // Only true silence counts toward the idle
+                                // timeout. Sounds do not reset it, and neither
+                                // does an empty or rejected result: it restarts
+                                // only when a new Listening turn begins.
                                 listening_idle_ms += chunk_ms;
                                 if listening_idle_ms >= current_idle_target_ms {
                                     let _ = app.emit("conversation-ended", ());
@@ -474,19 +514,25 @@ fn worker_loop(
                         listening_speech_peak_rms = 0.0;
                     }
                     Mode::Speaking => {
+                        let playing = crate::commands::chat::local_audio_playing();
+                        if let (Some(stats), true) = (barge_stats.as_mut(), playing) {
+                            stats.playing_ms += chunk_ms;
+                        }
                         if barge_in_enabled {
                             if let Some(window) = wake_window.push(&mono, sr, !wake_pending) {
                                 wake_pending = true;
+                                let peak_rms = crate::voice::wake_window::peak_frame_rms(&window, sr as usize / 10);
                                 let tx = tx.clone();
                                 let epoch = wake_epoch;
                                 std::thread::spawn(move || {
-                                    let matched = crate::voice::sherpa_wake::check_interrupt_wake(
+                                    let started = Instant::now();
+                                    let result = crate::voice::sherpa_wake::check_interrupt_wake(
                                         &window,
                                         sr,
                                         wake_threshold,
-                                    )
-                                    .unwrap_or(false);
-                                    let _ = tx.send(Msg::WakeResult(epoch, matched));
+                                    );
+                                    let latency_ms = started.elapsed().as_millis() as u64;
+                                    let _ = tx.send(Msg::WakeResult(epoch, result, latency_ms, playing, peak_rms));
                                 });
                             }
                         }
@@ -528,7 +574,13 @@ fn worker_loop(
                     }
                     mode = Mode::Speaking;
                     wake_epoch = wake_epoch.wrapping_add(1);
+                    if let Some(stats) = barge_stats.take() {
+                        stats.finish(wake_window.gated, false);
+                    }
                     wake_window.clear();
+                    if barge_in_enabled {
+                        barge_stats = Some(BargeStats::new(wake_epoch));
+                    }
                     in_speech_burst = false;
                     emit_state("speaking");
                 } else {
@@ -546,10 +598,8 @@ fn worker_loop(
                         let _ = app.emit("conversation-ended", ());
                         break;
                     }
-                    // Go back to Listening with shorter idle deadline.
+                    // Back to Listening; the idle clock keeps running.
                     mode = Mode::Listening;
-                    listening_idle_ms = 0;
-                    current_idle_target_ms = silence_timeout_s * 1000;
                     silence_run_ms = 0;
                     accumulated_speech_ms = 0;
                     utter_buf.clear();
@@ -565,8 +615,22 @@ fn worker_loop(
                     let _ = app.emit("conversation-ended", ());
                     break;
                 }
-                // Not counted as an empty STT result and the idle clock keeps
-                // running, so a silent owner still times out normally.
+                // Counts as an empty result (user decision 2026-11-27): noise
+                // and other speakers end the conversation like empty STT does.
+                // The idle clock keeps running.
+                consecutive_empty_stt += 1;
+                eprintln!(
+                    "[conv] rejected counts as empty ({}/{})",
+                    consecutive_empty_stt, MAX_CONSECUTIVE_EMPTY_STT
+                );
+                if consecutive_empty_stt >= MAX_CONSECUTIVE_EMPTY_STT {
+                    eprintln!(
+                        "[conv] {} consecutive empty or rejected results, ending conversation",
+                        consecutive_empty_stt
+                    );
+                    let _ = app.emit("conversation-ended", ());
+                    break;
+                }
                 mode = Mode::Listening;
                 silence_run_ms = 0;
                 accumulated_speech_ms = 0;
@@ -575,10 +639,21 @@ fn worker_loop(
                 emit_state("listening");
             }
 
-            Ok(Msg::WakeResult(epoch, matched)) => {
+            Ok(Msg::WakeResult(epoch, result, latency_ms, playing, peak_rms)) => {
                 wake_pending = false;
-                if mode != Mode::Speaking || epoch != wake_epoch || !matched {
+                if mode != Mode::Speaking || epoch != wake_epoch {
                     continue;
+                }
+                // Errors fail closed (no interruption) but are always logged.
+                let matched = match (&result, barge_stats.as_mut()) {
+                    (_, None) => false,
+                    (r, Some(stats)) => stats.record(r, latency_ms, wake_threshold, playing, peak_rms),
+                };
+                if !matched {
+                    continue;
+                }
+                if let Some(stats) = barge_stats.take() {
+                    stats.finish(wake_window.gated, true);
                 }
                 crate::commands::chat::stop_audio_queue("barge-in wake");
                 mode = Mode::Acknowledging;
@@ -611,6 +686,7 @@ fn worker_loop(
                 accept_after = Instant::now() + ready_delay;
                 mode = Mode::Listening;
                 listening_idle_ms = 0;
+                no_progress_since = Instant::now();
                 utter_buf.clear();
                 accumulated_speech_ms = 0;
                 silence_run_ms = 0;
@@ -627,16 +703,21 @@ fn worker_loop(
                     continue;
                 }
                 wake_epoch = wake_epoch.wrapping_add(1);
+                if let Some(stats) = barge_stats.take() {
+                    stats.finish(wake_window.gated, false);
+                }
                 wake_window.clear();
-                mode = Mode::Listening;
-                accept_after = Instant::now() + Duration::from_millis(150);
-                listening_idle_ms = 0;
+                // Same cue as after wake or barge-in, so the user hears that PA
+                // is done and listening; Msg::Ready then switches to Listening.
+                mode = Mode::Acknowledging;
+                ready_since = Instant::now();
                 current_idle_target_ms = silence_timeout_s * 1000;
                 silence_run_ms = 0;
                 utter_buf.clear();
                 accumulated_speech_ms = 0;
                 in_speech_burst = false;
-                emit_state("listening");
+                ready_id = READY_ID.fetch_add(1, Ordering::Relaxed) + 1;
+                let _ = app.emit("conversation-ready-prompt", ready_id);
             }
             Err(RecvTimeoutError::Timeout) => {}
 
@@ -644,29 +725,224 @@ fn worker_loop(
         }
     }
 
+    if let Some(stats) = barge_stats.take() {
+        stats.finish(wake_window.gated, false);
+    }
     stop_streaming_capture(stream_handle);
     eprintln!("[conv] worker exit");
 }
 
-/// `(speaker, threshold)` when every utterance must match the owner's voiceprint.
-fn owner_gate() -> Result<Option<(String, f32)>, String> {
+/// Wake-phrase interruption checks during one Speaking turn. Keyword hits,
+/// errors and a summary when the turn ends go to stderr and to
+/// `~/.pocket-agent/logs/barge-in.log`; plain misses are only counted.
+struct BargeStats {
+    turn: u64,
+    started: Instant,
+    checks: u32,
+    /// Checks of windows taken while PA's audio was playing on this computer.
+    checks_playing: u32,
+    /// Time PA's audio was actually playing (the rest is waiting for Hermes/TTS).
+    playing_ms: u64,
+    keyword_hits: u32,
+    speaker_rejects: u32,
+    errors: u32,
+    max_latency_ms: u64,
+}
+
+impl BargeStats {
+    fn new(turn: u64) -> Self {
+        BargeStats {
+            turn,
+            started: Instant::now(),
+            checks: 0,
+            checks_playing: 0,
+            playing_ms: 0,
+            keyword_hits: 0,
+            speaker_rejects: 0,
+            errors: 0,
+            max_latency_ms: 0,
+        }
+    }
+
+    /// Count one check; true when it should interrupt.
+    fn record(
+        &mut self,
+        result: &Result<crate::voice::sherpa_wake::WakeCheckResult, String>,
+        latency_ms: u64,
+        threshold: f32,
+        playing: bool,
+        peak_rms: f64,
+    ) -> bool {
+        self.checks += 1;
+        if playing {
+            self.checks_playing += 1;
+        }
+        self.max_latency_ms = self.max_latency_ms.max(latency_ms);
+        match result {
+            Err(e) => {
+                self.errors += 1;
+                barge_log(&format!("[conv] barge-in error: {e} latency={latency_ms}ms"));
+                false
+            }
+            Ok(r) if !r.keyword_match => {
+                // KWS returns no text on a miss; log the window's loudness so
+                // missed attempts can be told apart from silence.
+                barge_log(&format!(
+                    "[conv] barge-in miss: peak_rms={peak_rms:.4} latency={latency_ms}ms playing={playing}"
+                ));
+                false
+            }
+            Ok(r) => {
+                self.keyword_hits += 1;
+                barge_log(&format!(
+                    "[conv] barge-in check: kw=\"{}\" speaker_match={} score={:.2} threshold={:.2} start={}ms peak_rms={:.4} latency={}ms playing={}",
+                    r.keyword_text, r.speaker_match, r.score, threshold, r.start_ms, peak_rms, latency_ms, playing
+                ));
+                let interrupts = r.interrupts();
+                if !interrupts {
+                    self.speaker_rejects += 1;
+                }
+                interrupts
+            }
+        }
+    }
+
+    fn finish(self, gated: u32, interrupted: bool) {
+        barge_log(&format!(
+            "[conv] barge-in summary: turn={} speaking={:.1}s playing={:.1}s checks={} checks_playing={} too_quiet={} keyword_hits={} speaker_rejects={} errors={} max_latency={}ms interrupted={}",
+            self.turn,
+            self.started.elapsed().as_secs_f32(),
+            self.playing_ms as f32 / 1000.0,
+            self.checks,
+            self.checks_playing,
+            gated,
+            self.keyword_hits,
+            self.speaker_rejects,
+            self.errors,
+            self.max_latency_ms,
+            interrupted
+        ));
+    }
+}
+
+fn barge_log(line: &str) {
+    eprintln!("{line}");
+    #[cfg(not(test))]
+    append_barge_log(line);
+}
+
+#[cfg(not(test))]
+fn append_barge_log(line: &str) {
+    use std::io::Write;
+    const MAX_BYTES: u64 = 1024 * 1024;
+    let Some(dir) = dirs::home_dir().map(|h| h.join(".pocket-agent").join("logs")) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("barge-in.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_BYTES) {
+        let _ = std::fs::rename(&path, dir.join("barge-in.log.1"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        let _ = writeln!(f, "{ts} {line}");
+    }
+}
+
+/// The owner's sample for the current audio source, and the threshold, when
+/// every utterance must match. A source switch ends the conversation, so the
+/// sample picked here holds for the whole session.
+fn owner_gate() -> Result<Option<(OwnerSample, f32)>, String> {
+    use crate::voice::sherpa_wake::{effective_voiceprint, voiceprints_dir, VoiceSource};
     let config = crate::commands::settings_repository::load()?;
     if !config.conversation_owner_only {
         return Ok(None);
     }
-    let voiceprint = crate::voice::sherpa_wake::voiceprints_dir()
-        .join(format!("{}.bin", config.last_enrolled_speaker));
-    if config.last_enrolled_speaker.is_empty() || !voiceprint.is_file() {
+    let Some(sample) = effective_voiceprint(&voiceprints_dir(), &config.last_enrolled_speaker, VoiceSource::current())
+    else {
         return Err("已开启「连续对话仅识别本人」，请先录制声纹".into());
+    };
+    Ok(Some((sample, config.wake_word_threshold)))
+}
+
+type OwnerSample = (crate::voice::sherpa_wake::VoiceSource, std::path::PathBuf);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerDecision {
+    Pass,
+    Reject,
+    Error,
+}
+
+impl OwnerDecision {
+    fn as_str(self) -> &'static str {
+        match self {
+            OwnerDecision::Pass => "pass",
+            OwnerDecision::Reject => "reject",
+            OwnerDecision::Error => "error",
+        }
     }
-    Ok(Some((config.last_enrolled_speaker, config.wake_word_threshold)))
+}
+
+fn evaluate_owner_gate(
+    outcome: &Result<crate::voice::sherpa_wake::OwnerScore, String>,
+    threshold: f32,
+) -> OwnerDecision {
+    match outcome {
+        Err(_) => OwnerDecision::Error,
+        // Speech-only score: the voiceprint is enrolled from speech only, and
+        // a clip without speech (trimmed missing) is never the owner.
+        Ok(s) => match s.trimmed {
+            Some(t) if t.is_finite() && threshold.is_finite() && t >= threshold => OwnerDecision::Pass,
+            _ => OwnerDecision::Reject,
+        },
+    }
+}
+
+fn format_owner_gate_log(
+    decision: OwnerDecision,
+    outcome: &Result<crate::voice::sherpa_wake::OwnerScore, String>,
+    threshold: f32,
+    audio_secs: f32,
+    sample_source: &str,
+) -> String {
+    let sanitize = |s: &str| s.replace(['\r', '\n'], " ");
+    let (score_s, trimmed_s, speech_s, err_s) = match outcome {
+        Ok(s) => (
+            format!("{:.3}", s.score),
+            s.trimmed
+                .filter(|v| v.is_finite())
+                .map(|v| format!("{:.3}", v))
+                .unwrap_or_else(|| "-".into()),
+            s.speech_s
+                .filter(|v| v.is_finite())
+                .map(|v| format!("{:.2}s", v))
+                .unwrap_or_else(|| "-".into()),
+            s.trim_error
+                .as_deref()
+                .map(sanitize)
+                .unwrap_or_else(|| "-".into()),
+        ),
+        Err(e) => ("-".into(), "-".into(), "-".into(), sanitize(e)),
+    };
+    format!(
+        "[conv] owner gate: result={} score={} trimmed={} speech={} audio={:.2}s threshold={:.2} sample={} err={}",
+        decision.as_str(),
+        score_s,
+        trimmed_s,
+        speech_s,
+        audio_secs,
+        threshold,
+        sample_source,
+        err_s
+    )
 }
 
 fn spawn_transcribe(
     samples: Vec<i16>,
     sample_rate: u32,
     tx: Sender<Msg>,
-    owner_gate: Option<(String, f32)>,
+    owner_gate: Option<(OwnerSample, f32)>,
 ) {
     // Taken on the worker, while the session is live: ending the session
     // cancels this transcription in any stage, including the speaker check.
@@ -691,15 +967,21 @@ fn spawn_transcribe(
                 }
             };
 
-            if let Some((speaker, threshold)) = owner_gate {
-                let score = crate::voice::sherpa_wake::owner_similarity(wav_path, &speaker)
-                    .unwrap_or_else(|e| {
-                        eprintln!("[conv] speaker check failed: {}", e);
-                        0.0
-                    });
-                if score < threshold {
+            if let Some((sample, threshold)) = owner_gate {
+                let audio_secs = samples.len() as f32 / sample_rate.max(1) as f32;
+                let outcome = crate::voice::sherpa_wake::owner_similarity(wav_path, &sample);
+                let decision = evaluate_owner_gate(&outcome, threshold);
+                barge_log(&format_owner_gate_log(
+                    decision,
+                    &outcome,
+                    threshold,
+                    audio_secs,
+                    sample.0.as_str(),
+                ));
+                if decision != OwnerDecision::Pass {
                     let _ = std::fs::remove_file(&path);
-                    let _ = tx.send(Msg::SpeakerRejected(score));
+                    let rejected_score = outcome.as_ref().ok().and_then(|s| s.trimmed).unwrap_or(0.0);
+                    let _ = tx.send(Msg::SpeakerRejected(rejected_score));
                     return;
                 }
             }
@@ -756,6 +1038,12 @@ fn should_flush(silence_run_ms: u64, pause_tolerance_ms: u64, total_secs: f32) -
     silence_run_ms >= pause_tolerance_ms || total_secs >= MAX_UTTERANCE_S
 }
 
+/// Longest a Listening turn may go without a recognised utterance, silence or
+/// not: three idle timeouts, at least 20 s.
+fn no_progress_limit(silence_timeout_s: u64) -> Duration {
+    Duration::from_secs(silence_timeout_s.saturating_mul(3).max(20))
+}
+
 fn rms_i16(samples: &[i16]) -> f32 {
     if samples.is_empty() {
         return 0.0;
@@ -788,5 +1076,89 @@ mod tests {
     #[test]
     fn flushes_at_max_utterance_length() {
         assert!(should_flush(0, 2500, MAX_UTTERANCE_S));
+    }
+
+    #[test]
+    fn no_progress_limit_is_three_idle_timeouts_at_least_20s() {
+        assert_eq!(no_progress_limit(5), Duration::from_secs(20));
+        assert_eq!(no_progress_limit(10), Duration::from_secs(30));
+    }
+
+    fn check(keyword: bool, speaker: bool) -> Result<crate::voice::sherpa_wake::WakeCheckResult, String> {
+        Ok(crate::voice::sherpa_wake::WakeCheckResult {
+            keyword_match: keyword,
+            speaker_match: speaker,
+            keyword_text: if keyword { "pocky pocky".into() } else { String::new() },
+            score: 0.3,
+            start_ms: 0,
+        })
+    }
+
+    #[test]
+    fn barge_stats_count_every_outcome_and_only_full_matches_interrupt() {
+        let mut stats = BargeStats::new(1);
+        assert!(!stats.record(&check(false, false), 30, 0.4, true, 0.02));
+        assert!(!stats.record(&check(true, false), 45, 0.4, true, 0.02));
+        assert!(!stats.record(&Err("503".into()), 10, 0.4, false, 0.02));
+        assert!(stats.record(&check(true, true), 20, 0.4, false, 0.02));
+        assert_eq!(
+            (stats.checks, stats.checks_playing, stats.keyword_hits, stats.speaker_rejects, stats.errors, stats.max_latency_ms),
+            (4, 2, 2, 1, 1, 45)
+        );
+    }
+
+    fn owner_score(score: f32, trimmed: Option<f32>, speech_s: Option<f32>, trim_error: Option<&str>) -> crate::voice::sherpa_wake::OwnerScore {
+        crate::voice::sherpa_wake::OwnerScore {
+            score,
+            trimmed,
+            speech_s,
+            trim_error: trim_error.map(String::from),
+        }
+    }
+
+    #[test]
+    fn owner_gate_decision_is_fail_closed_and_uses_speech_only_score() {
+        // Pass uses the speech-only score even when the full clip scores low.
+        assert_eq!(
+            evaluate_owner_gate(&Ok(owner_score(0.20, Some(0.50), Some(1.0), None)), 0.50),
+            OwnerDecision::Pass
+        );
+        // Reject on the speech-only score even when the full clip scores high.
+        assert_eq!(
+            evaluate_owner_gate(&Ok(owner_score(0.85, Some(0.49), Some(1.0), None)), 0.50),
+            OwnerDecision::Reject
+        );
+        // No speech (or trimming failed) rejects, whatever the full score.
+        assert_eq!(evaluate_owner_gate(&Ok(owner_score(0.90, None, Some(0.0), None)), 0.50), OwnerDecision::Reject);
+        assert_eq!(
+            evaluate_owner_gate(&Ok(owner_score(0.90, None, None, Some("VAD model not loaded"))), 0.50),
+            OwnerDecision::Reject
+        );
+        // Non-finite score or threshold must reject.
+        assert_eq!(evaluate_owner_gate(&Ok(owner_score(0.9, Some(f32::NAN), None, None)), 0.50), OwnerDecision::Reject);
+        assert_eq!(evaluate_owner_gate(&Ok(owner_score(0.9, Some(f32::INFINITY), None, None)), 0.50), OwnerDecision::Reject);
+        assert_eq!(evaluate_owner_gate(&Ok(owner_score(0.9, Some(0.90), None, None)), f32::NAN), OwnerDecision::Reject);
+        assert_eq!(evaluate_owner_gate(&Ok(owner_score(0.9, Some(0.90), None, None)), f32::INFINITY), OwnerDecision::Reject);
+        // Error outcome fails closed.
+        assert_eq!(evaluate_owner_gate(&Err("embed failed".into()), 0.50), OwnerDecision::Error);
+    }
+
+    #[test]
+    fn owner_gate_log_matches_audit_format() {
+        let pass = Ok(owner_score(0.512, Some(0.43), Some(1.24), None));
+        assert_eq!(
+            format_owner_gate_log(OwnerDecision::Pass, &pass, 0.50, 3.80, "desktop"),
+            "[conv] owner gate: result=pass score=0.512 trimmed=0.430 speech=1.24s audio=3.80s threshold=0.50 sample=desktop err=-"
+        );
+        let no_trim = Ok(owner_score(0.410, None, None, Some("VAD model not loaded")));
+        assert_eq!(
+            format_owner_gate_log(OwnerDecision::Reject, &no_trim, 0.50, 2.50, "phone"),
+            "[conv] owner gate: result=reject score=0.410 trimmed=- speech=- audio=2.50s threshold=0.50 sample=phone err=VAD model not loaded"
+        );
+        let err: Result<crate::voice::sherpa_wake::OwnerScore, String> = Err("dim mismatch".into());
+        assert_eq!(
+            format_owner_gate_log(OwnerDecision::Error, &err, 0.50, 1.00, "desktop"),
+            "[conv] owner gate: result=error score=- trimmed=- speech=- audio=1.00s threshold=0.50 sample=desktop err=dim mismatch"
+        );
     }
 }

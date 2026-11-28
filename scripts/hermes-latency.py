@@ -29,6 +29,10 @@ def parse_turns(path, since, session):
         if not line[:4].isdigit() or line[:10] < since or session not in line:
             continue
         if "agent.turn_context: conversation turn" in line:
+            # background skill review: its turn_context can land before the user turn's
+            # "response ready", so skip it instead of letting it replace the open turn
+            if "msg='Review the" in line:
+                continue
             m = re.search(r"history=(\d+) msg='(.{0,30})", line)
             cur = {"t0": stamp(line), "history": int(m.group(1)) if m else 0, "msg": m.group(2) if m else "",
                    "llm": [], "tokens": [], "cache": [], "tools": collections.defaultdict(float), "events": []}
@@ -49,14 +53,13 @@ def parse_turns(path, since, session):
             cur["events"].append(line[11:19] + " " + line.split(": ", 1)[-1][:60].strip())
         elif "gateway.run: response ready" in line:
             cur["total"] = float(re.search(r"time=([\d.]+)s", line).group(1))
-            cur["background"] = cur["msg"].startswith("Review the")
             turns.append(cur)
             cur = None
     return turns
 
 
 def analyze(args):
-    turns = [t for t in parse_turns(args.log, args.since, args.session) if not t["background"] and t["llm"]]
+    turns = [t for t in parse_turns(args.log, args.since, args.session) if t["llm"]]
     if not turns:
         sys.exit("no turns found")
     totals = [t["total"] for t in turns]

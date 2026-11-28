@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 use base64::Engine;
 
@@ -34,6 +34,83 @@ pub fn voiceprints_dir() -> std::path::PathBuf {
         .unwrap_or_default()
         .join(".pocket-agent")
         .join("voiceprints")
+}
+
+/// The microphone a voiceprint sample was recorded on. A speaker holds at most
+/// one sample per source; checks use the one effective_voiceprint picks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VoiceSource {
+    Desktop,
+    Phone,
+}
+
+impl VoiceSource {
+    pub const ALL: [VoiceSource; 2] = [VoiceSource::Desktop, VoiceSource::Phone];
+
+    /// Where wake and conversation listen right now.
+    pub fn current() -> VoiceSource {
+        if crate::voice::remote::is_online() {
+            VoiceSource::Phone
+        } else {
+            VoiceSource::Desktop
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VoiceSource::Desktop => "desktop",
+            VoiceSource::Phone => "phone",
+        }
+    }
+
+    /// `{name}.bin` (the original, desktop) or `{name}.phone.bin`. Names
+    /// cannot contain '.', so `Me.phone` is never a speaker of its own.
+    fn suffix(self) -> &'static str {
+        match self {
+            VoiceSource::Desktop => ".bin",
+            VoiceSource::Phone => ".phone.bin",
+        }
+    }
+}
+
+/// The samples `name` has in `dir`, desktop first. Empty = no voiceprint
+/// (including an invalid name).
+pub fn voiceprint_paths(dir: &std::path::Path, name: &str) -> Vec<(VoiceSource, std::path::PathBuf)> {
+    if validate_speaker_name(name).is_err() {
+        return Vec::new();
+    }
+    VoiceSource::ALL
+        .iter()
+        .map(|&source| (source, dir.join(format!("{}{}", name, source.suffix()))))
+        .filter(|(_, path)| path.is_file())
+        .collect()
+}
+
+/// The one sample to score against while listening on `source`: the phone
+/// sample on the phone when there is one, otherwise the desktop sample. None
+/// means no voiceprint, and owner-only checks fail closed.
+pub fn effective_voiceprint(
+    dir: &std::path::Path,
+    name: &str,
+    source: VoiceSource,
+) -> Option<(VoiceSource, std::path::PathBuf)> {
+    let samples = voiceprint_paths(dir, name);
+    let pick = |want: VoiceSource| samples.iter().find(|(s, _)| *s == want).cloned();
+    match source {
+        VoiceSource::Phone => pick(VoiceSource::Phone).or_else(|| pick(VoiceSource::Desktop)),
+        VoiceSource::Desktop => pick(VoiceSource::Desktop),
+    }
+}
+
+/// Which speaker and source a voiceprint file belongs to.
+fn speaker_of(file_name: &str) -> Option<(String, VoiceSource)> {
+    let (name, source) = match file_name.strip_suffix(VoiceSource::Phone.suffix()) {
+        Some(name) => (name, VoiceSource::Phone),
+        None => (file_name.strip_suffix(VoiceSource::Desktop.suffix())?, VoiceSource::Desktop),
+    };
+    validate_speaker_name(name).ok()?;
+    Some((name.to_string(), source))
 }
 
 // ── Global state ─────────────────────────────────────────────────────────────
@@ -203,34 +280,41 @@ pub fn start_wake_listener(app: AppHandle, _threshold: f32, _speaker_name: Optio
         return Err("wake listener already active".into());
     }
 
-    let setup = (|| {
-        let config = crate::commands::settings_repository::load()?;
-        // Settled config, not a transient failure: say so without a request.
-        if config.wake_phrase.trim().is_empty() {
-            return Err(wake_error("wake_phrase_empty", serde_json::json!({})));
-        }
-        let config = kws_config(&config);
-        let client = kws_client(5)?;
-        let session = kws_open(&client, &config)?;
-        Ok::<_, String>((config, client, session))
-    })();
-    let (config, client, session) = match setup {
-        Ok(v) => v,
-        Err(e) => { WAKE_ACTIVE.store(false, Ordering::Release); return Err(e); }
-    };
     let (tx, rx) = mpsc::sync_channel::<Vec<i16>>(16);
     let overflow = Arc::new(AtomicBool::new(false));
     let overflow_capture = overflow.clone();
-    let stream_handle = match start_streaming_capture(OWNER_WAKE, move |samples, _sr| {
-        if tx.try_send(samples.to_vec()).is_err() { overflow_capture.store(true, Ordering::Release); }
-    }) {
-        Ok(h) => h,
-        Err(e) => {
+    let started = open_then_capture(
+        |source| {
+            let config = crate::commands::settings_repository::load()?;
+            // Settled config, not a transient failure: say so without a request.
+            if config.wake_phrase.trim().is_empty() {
+                return Err(wake_error("wake_phrase_empty", serde_json::json!({})));
+            }
+            // Fixed for the session: a source switch restarts the listener.
+            let config = kws_config(&config, source);
+            let client = kws_client(5)?;
+            let session = kws_open(&client, &config)?;
+            Ok((config, client, session))
+        },
+        || {
+            start_streaming_capture(OWNER_WAKE, move |samples, _sr| {
+                if tx.try_send(samples.to_vec()).is_err() { overflow_capture.store(true, Ordering::Release); }
+            })
+            .map_err(|e| {
+                eprintln!("[wake] mic capture: {}", e);
+                wake_error("wake_mic_unavailable", serde_json::json!({}))
+            })
+        },
+        |(_, client, session), handle| {
+            if let Some(handle) = handle {
+                stop_streaming_capture(handle);
+            }
             let _ = client.delete(format!("{}/kws/session/{}", STT_SERVER_URL, session)).send();
-            WAKE_ACTIVE.store(false, Ordering::Release);
-            eprintln!("[wake] mic capture: {}", e);
-            return Err(wake_error("wake_mic_unavailable", serde_json::json!({})));
-        }
+        },
+    );
+    let ((config, client, session), stream_handle) = match started {
+        Ok(v) => v,
+        Err(e) => { WAKE_ACTIVE.store(false, Ordering::Release); return Err(e); }
     };
 
     let device_sr = stream_handle.sample_rate;
@@ -285,6 +369,33 @@ pub fn start_wake_listener(app: AppHandle, _threshold: f32, _speaker_name: Optio
     Ok(())
 }
 
+/// Opens a session configured for the current audio source, then starts the
+/// capture. A source switch in between would leave the old source's session
+/// (and voiceprint sample) listening on the new source, and the capture would
+/// not look stale; it is undone instead and the caller retries.
+fn open_then_capture<S, H>(
+    open: impl FnOnce(VoiceSource) -> Result<S, String>,
+    capture: impl FnOnce() -> Result<H, String>,
+    close: impl FnOnce(&S, Option<H>),
+) -> Result<(S, H), String> {
+    // Read before the source: a switch stores the source, then bumps the epoch.
+    let epoch = crate::voice::remote::source_epoch();
+    let session = open(VoiceSource::current())?;
+    let handle = match capture() {
+        Ok(h) => h,
+        Err(e) => {
+            close(&session, None);
+            return Err(e);
+        }
+    };
+    if crate::voice::remote::source_epoch() != epoch {
+        eprintln!("[wake] audio source switched while starting, undoing");
+        close(&session, Some(handle));
+        return Err("audio source switched while starting the wake listener".into());
+    }
+    Ok((session, handle))
+}
+
 pub fn stop_wake_listener() {
     if !WAKE_ACTIVE.load(Ordering::Acquire) {
         return;
@@ -335,8 +446,9 @@ fn wake_http_worker_loop(
                 break;
             }
             let paused = WAKE_PAUSED.load(Ordering::Acquire);
-            let gap = overflow.swap(false, Ordering::AcqRel)
-                || last_sent.elapsed() > Duration::from_secs(10);
+            let overflowed = overflow.swap(false, Ordering::AcqRel);
+            let idle = last_sent.elapsed() > Duration::from_secs(10);
+            let gap = overflowed || idle;
             if paused {
                 was_paused = true;
                 pcm.clear();
@@ -344,6 +456,7 @@ fn wake_http_worker_loop(
                 continue;
             }
             if was_paused || gap {
+                eprintln!("[wake] session reset: resumed={} overflow={} idle={}", was_paused, overflowed, idle);
                 while rx.try_recv().is_ok() {}
                 let _ = client.delete(format!("{}/kws/session/{}", STT_SERVER_URL, session)).send();
                 session = kws_open(&client, &config)?;
@@ -410,10 +523,11 @@ fn kws_response(response: Result<reqwest::blocking::Response, reqwest::Error>) -
     serde_json::from_str(&text).map_err(|e| e.to_string())
 }
 
-pub fn kws_config(config: &crate::commands::config::AppConfig) -> serde_json::Value {
+/// `source` picks which voiceprint sample the detector scores against.
+pub fn kws_config(config: &crate::commands::config::AppConfig, source: VoiceSource) -> serde_json::Value {
     serde_json::json!({"phrase": config.wake_phrase, "kws_threshold": config.wake_kws_threshold,
         "owner_only": config.wake_owner_only, "speaker": config.last_enrolled_speaker,
-        "speaker_threshold": config.wake_word_threshold})
+        "speaker_threshold": config.wake_word_threshold, "voice_source": source.as_str()})
 }
 
 fn kws_open(client: &reqwest::blocking::Client, config: &serde_json::Value) -> Result<String, String> {
@@ -430,14 +544,21 @@ pub fn kws_model_action(install: bool) -> Result<serde_json::Value, String> {
     }
 }
 
+/// What the detector would listen for: `{text, tokens}`, or a coded wake error.
+pub fn kws_pronounce(phrase: &str) -> Result<serde_json::Value, String> {
+    kws_response(kws_client(5)?.get(format!("{}/kws/pronounce", STT_SERVER_URL))
+        .query(&[("phrase", phrase)]).send())
+}
+
 pub fn test_wake_audio(path: &str, config: &crate::commands::config::AppConfig) -> Result<serde_json::Value, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let mut reader = hound::WavReader::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
     let spec = reader.spec();
     let samples: Vec<i16> = reader.samples::<i16>().collect::<Result<_, _>>().map_err(|e| e.to_string())?;
     let samples = Resampler16k::new(spec.sample_rate).process(&downmix_to_mono(&samples, spec.channels));
-    let config = kws_config(config);
-    let v = kws_check_samples(&samples, &config)?;
+    // The settings page records the test on this computer's microphone.
+    let config = kws_config(config, VoiceSource::Desktop);
+    let v = kws_check_samples(&samples, &config, "0")?;
     if v["keyword_match"].as_bool() == Some(true) {
         log_speaker_score(&v, &config, spec.sample_rate);
     }
@@ -453,34 +574,47 @@ fn log_speaker_score(v: &serde_json::Value, config: &serde_json::Value, device_s
     );
 }
 
-fn kws_check_samples(samples: &[i16], config: &serde_json::Value) -> Result<serde_json::Value, String> {
+/// Start offsets (ms) tried for each 3 s interruption window. Over PA's speech
+/// the spotter mostly fires only when the clip starts shortly before the
+/// phrase, so with a single start a fresh phrase at the end of the window was
+/// caught one or two windows (0.8-1.6 s) later. Replays of real windows
+/// (2026-11-27) caught it at the first window in 5 of 8 turns with these starts,
+/// later in none. 0 comes first; a decode is ~20 ms and the first full match
+/// stops the rest.
+const INTERRUPT_STARTS_MS: &str = "0,320,640,960,1280,1600,1920,2240";
+
+fn kws_check_samples(samples: &[i16], config: &serde_json::Value, starts_ms: &str) -> Result<serde_json::Value, String> {
     let part = reqwest::blocking::multipart::Part::bytes(i16_to_wav(samples, TARGET_SR))
         .file_name("wake.wav").mime_str("audio/wav").map_err(|e| e.to_string())?;
-    let form = reqwest::blocking::multipart::Form::new().part("file", part).text("config", config.to_string());
+    let form = reqwest::blocking::multipart::Form::new()
+        .part("file", part)
+        .text("config", config.to_string())
+        .text("starts_ms", starts_ms.to_string());
     kws_response(kws_client(10)?.post(format!("{}/kws/check", STT_SERVER_URL)).multipart(form).send())
 }
 
 #[derive(Debug)]
-struct WakeCheckResult {
-    speaker_match: bool,
-    keyword_match: bool,
-    keyword_text: String,
-    score: f64,
+pub struct WakeCheckResult {
+    pub speaker_match: bool,
+    pub keyword_match: bool,
+    pub keyword_text: String,
+    pub score: f64,
+    /// Start offset of the clip that produced this result.
+    pub start_ms: u32,
+}
+
+impl WakeCheckResult {
+    pub fn interrupts(&self) -> bool {
+        self.speaker_match && self.keyword_match && !self.keyword_text.trim().is_empty()
+    }
 }
 
 /// Reuse enrolled keyword AND speaker verification during playback. Errors fail
 /// closed: generic speech, noise or an unavailable service cannot interrupt.
 /// Speaker verification reduces speaker echo false positives; it is not AEC.
-pub fn check_interrupt_wake(samples: &[i16], sr: u32, threshold: f32) -> Result<bool, String> {
-    let result = wake_http_check(samples, sr, 1, threshold)?;
-    if result.keyword_match {
-        // Keyword hits are rare; log them so every barge-in stop can be traced.
-        eprintln!(
-            "[conv] barge-in check: kw=\"{}\" speaker_match={} score={:.2} threshold={:.2}",
-            result.keyword_text, result.speaker_match, result.score, threshold
-        );
-    }
-    Ok(result.speaker_match && result.keyword_match && !result.keyword_text.trim().is_empty())
+/// The caller logs the result (conversation.rs keeps per-turn statistics).
+pub fn check_interrupt_wake(samples: &[i16], sr: u32, threshold: f32) -> Result<WakeCheckResult, String> {
+    wake_http_check(samples, sr, 1, threshold)
 }
 
 /// Send audio buffer to Python /wake/check endpoint.
@@ -493,14 +627,15 @@ fn wake_http_check(
     let config = crate::commands::settings_repository::load()?;
     let mono = downmix_to_mono(raw_samples, device_ch);
     let samples = Resampler16k::new(device_sr).process(&mono);
-    let mut config = kws_config(&config);
+    let mut config = kws_config(&config, VoiceSource::current());
     config["speaker_threshold"] = serde_json::json!(threshold);
-    let v = kws_check_samples(&samples, &config)?;
+    let v = kws_check_samples(&samples, &config, INTERRUPT_STARTS_MS)?;
     Ok(WakeCheckResult {
         speaker_match: v["speaker_match"].as_bool().unwrap_or(false),
         keyword_match: v["keyword_match"].as_bool().unwrap_or(false),
         keyword_text: v["keyword_text"].as_str().unwrap_or("").to_string(),
         score: v["score"].as_f64().unwrap_or(0.0),
+        start_ms: v["start_ms"].as_u64().unwrap_or(0) as u32,
     })
 }
 
@@ -560,6 +695,22 @@ pub struct SpeakerInfo {
     pub enrolled_at: String,
 }
 
+#[derive(Debug, Serialize)]
+pub struct SampleInfo {
+    pub source: VoiceSource,
+    pub recorded_at: String,
+}
+
+fn modified_at(path: &std::path::Path) -> String {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(|t| {
+            let dt: chrono::DateTime<chrono::Utc> = t.into();
+            dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+        })
+        .unwrap_or_default()
+}
+
 
 
 /// Read WAV duration from header without decoding the whole file.
@@ -577,9 +728,57 @@ fn wav_duration_from_header(path: &str) -> f32 {
     data_size as f32 / (sample_rate as f32 * bytes_per_frame as f32)
 }
 
+const EMBEDDING_DIM: usize = 192;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OwnerScore {
+    pub score: f32,
+    pub trimmed: Option<f32>,
+    pub speech_s: Option<f32>,
+    pub trim_error: Option<String>,
+}
+
+struct EmbeddingResponse {
+    embedding: Vec<f32>,
+    embedding_trimmed: Option<Vec<f32>>,
+    speech_s: Option<f32>,
+    trim_error: Option<String>,
+}
+
+fn validate_embedding(emb: &[f32], expected_dim: usize, label: &str) -> Result<(), String> {
+    if emb.len() != expected_dim {
+        return Err(format!("{} dim mismatch: {} != {}", label, emb.len(), expected_dim));
+    }
+    if emb.iter().any(|x| !x.is_finite()) {
+        return Err(format!("{} contains non-finite values", label));
+    }
+    let norm_sq: f64 = emb.iter().map(|&x| (x as f64) * (x as f64)).sum();
+    if !norm_sq.is_finite() || norm_sq <= 0.0 {
+        return Err(format!("{} has zero norm", label));
+    }
+    Ok(())
+}
+
+fn decode_embedding_b64(emb_b64: &str, label: &str) -> Result<Vec<f32>, String> {
+    let emb_bytes = base64::engine::general_purpose::STANDARD
+        .decode(emb_b64)
+        .map_err(|e| format!("{} base64 decode failed: {}", label, e))?;
+    if emb_bytes.len() % 4 != 0 {
+        return Err(format!("{} byte length {} not divisible by 4", label, emb_bytes.len()));
+    }
+    Ok(emb_bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect())
+}
+
 /// Extract speaker embedding via HTTP to the Python STT server.
 /// Bypasses the native sherpa-onnx C API which has an ORT version mismatch on macOS 12.
 fn extract_embedding_http(wav_path: &str) -> Result<Vec<f32>, String> {
+    extract_embedding_http_with_trimmed(wav_path, false).map(|r| r.embedding)
+}
+
+fn extract_embedding_http_with_trimmed(wav_path: &str, trimmed: bool) -> Result<EmbeddingResponse, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()
@@ -599,7 +798,10 @@ fn extract_embedding_http(wav_path: &str) -> Result<Vec<f32>, String> {
         .mime_str("audio/wav")
         .map_err(|e| format!("mime error: {}", e))?;
 
-    let form = reqwest::blocking::multipart::Form::new().part("file", part);
+    let mut form = reqwest::blocking::multipart::Form::new().part("file", part);
+    if trimmed {
+        form = form.text("trimmed", "1");
+    }
 
     let resp = client
         .post(format!("{}/speaker/embed", STT_SERVER_URL))
@@ -617,20 +819,33 @@ fn extract_embedding_http(wav_path: &str) -> Result<Vec<f32>, String> {
         .map_err(|e| format!("解析 JSON 失败: {}", e))?;
 
     let emb_b64 = v["embedding"].as_str().ok_or("missing embedding field")?;
-    let emb_bytes = base64::engine::general_purpose::STANDARD
-        .decode(emb_b64)
-        .map_err(|e| format!("base64 decode failed: {}", e))?;
+    let embedding = decode_embedding_b64(emb_b64, "embedding")?;
 
-    let embedding: Vec<f32> = emb_bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
+    let mut trim_error = v["trim_error"].as_str().map(String::from);
+    let embedding_trimmed = match v["embedding_trimmed"].as_str() {
+        Some(b64) => match decode_embedding_b64(b64, "embedding_trimmed") {
+            Ok(vec) => Some(vec),
+            Err(e) => {
+                if trim_error.is_none() {
+                    trim_error = Some(e);
+                }
+                None
+            }
+        },
+        None => None,
+    };
+    let speech_s = v["speech_s"].as_f64().map(|x| x as f32).filter(|x| x.is_finite());
 
-    Ok(embedding)
+    Ok(EmbeddingResponse {
+        embedding,
+        embedding_trimmed,
+        speech_s,
+        trim_error,
+    })
 }
 
 /// Enroll voice identity; explicit KWS settings define the wake phrase.
-pub fn enroll_speaker(name: &str, wav_path: &str) -> Result<EnrollResult, String> {
+pub fn enroll_speaker(name: &str, wav_path: &str, source: VoiceSource) -> Result<EnrollResult, String> {
     validate_speaker_name(name)?;
     let duration_s = wav_duration_from_header(wav_path);
 
@@ -655,7 +870,8 @@ pub fn enroll_speaker(name: &str, wav_path: &str) -> Result<EnrollResult, String
 
     let form = reqwest::blocking::multipart::Form::new()
         .part("file", file_part)
-        .text("name", name.to_string());
+        .text("name", name.to_string())
+        .text("source", source.as_str());
 
     let resp = client
         .post(format!("{}/speaker/enroll", STT_SERVER_URL))
@@ -670,15 +886,21 @@ pub fn enroll_speaker(name: &str, wav_path: &str) -> Result<EnrollResult, String
         let status = resp.status();
         let body = resp.text().unwrap_or_default();
         eprintln!("[sherpa] enroll server returned {}: {}", status, body);
-        return Err(wake_error("voiceprint_enroll_failed", serde_json::json!({})));
+        // 503: speech detection is down, so recording again cannot help.
+        let code = if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            "wake_service_unavailable"
+        } else {
+            "voiceprint_enroll_failed"
+        };
+        return Err(wake_error(code, serde_json::json!({})));
     }
 
     let _v: serde_json::Value = resp.json()
         .map_err(|e| format!("enroll JSON: {}", e))?;
 
     eprintln!(
-        "[sherpa] enrolled '{}' (dur={:.1}s) — voice identity saved",
-        name, duration_s
+        "[sherpa] enrolled '{}' from {} (dur={:.1}s) — voice identity saved",
+        name, source.as_str(), duration_s
     );
 
     Ok(EnrollResult {
@@ -787,18 +1009,109 @@ pub fn remove_wake_word(name: &str, word: &str) -> Vec<String> {
     words
 }
 
-/// Cosine similarity between a WAV and one selected speaker's voiceprint.
-/// A missing voiceprint is an error so owner-only callers can fail closed.
-pub fn owner_similarity(wav_path: &str, speaker: &str) -> Result<f32, String> {
-    validate_speaker_name(speaker)?;
-    let ref_path = voiceprints_dir().join(format!("{}.bin", speaker));
-    let bytes = std::fs::read(&ref_path).map_err(|e| format!("voiceprint {}: {}", speaker, e))?;
-    let ref_emb: Vec<f32> = bytes
+fn read_voiceprint(path: &std::path::Path) -> Result<Vec<f32>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("voiceprint {}: {}", path.display(), e))?;
+    if bytes.len() % 4 != 0 {
+        return Err(format!(
+            "voiceprint {} byte length {} not divisible by 4",
+            path.display(),
+            bytes.len()
+        ));
+    }
+    let emb: Vec<f32> = bytes
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
-    let probe = extract_embedding_http(wav_path)?;
-    Ok(cosine_similarity(&probe, &ref_emb))
+    validate_embedding(&emb, EMBEDDING_DIM, "voiceprint")?;
+    Ok(emb)
+}
+
+fn score_owner_embeddings(
+    ref_emb: &[f32],
+    full_emb: &[f32],
+    trimmed_emb: Option<&[f32]>,
+    speech_s: Option<f32>,
+    mut trim_error: Option<String>,
+) -> Result<OwnerScore, String> {
+    validate_embedding(ref_emb, EMBEDDING_DIM, "voiceprint")?;
+    validate_embedding(full_emb, ref_emb.len(), "embedding")?;
+    let score = cosine_similarity(full_emb, ref_emb);
+    if !score.is_finite() {
+        return Err("non-finite cosine similarity".into());
+    }
+    let trimmed = match trimmed_emb {
+        Some(t_emb) => match validate_embedding(t_emb, ref_emb.len(), "embedding_trimmed") {
+            Ok(()) => {
+                let t = cosine_similarity(t_emb, ref_emb);
+                if t.is_finite() {
+                    Some(t)
+                } else {
+                    if trim_error.is_none() {
+                        trim_error = Some("non-finite trimmed cosine similarity".into());
+                    }
+                    None
+                }
+            }
+            Err(e) => {
+                if trim_error.is_none() {
+                    trim_error = Some(e);
+                }
+                None
+            }
+        },
+        None => None,
+    };
+    Ok(OwnerScore {
+        score,
+        trimmed,
+        speech_s,
+        trim_error,
+    })
+}
+
+/// Cosine similarity between a WAV and each of one speaker's samples, from a
+/// single embedding request. No sample is an error.
+pub fn owner_scores(wav_path: &str, speaker: &str) -> Result<Vec<(VoiceSource, f32)>, String> {
+    validate_speaker_name(speaker)?;
+    let paths = voiceprint_paths(&voiceprints_dir(), speaker);
+    if paths.is_empty() {
+        return Err(format!("no voiceprint for {}", speaker));
+    }
+    let mut refs = Vec::new();
+    for (source, path) in paths {
+        refs.push((source, read_voiceprint(&path)?));
+    }
+    // Speech only, like the conversation gate: a clip without speech scores 0.
+    let Some(probe) = extract_embedding_http_with_trimmed(wav_path, true)?.embedding_trimmed else {
+        return Ok(refs.iter().map(|(source, _)| (*source, 0.0)).collect());
+    };
+    validate_embedding(&probe, EMBEDDING_DIM, "embedding")?;
+    Ok(refs.iter().map(|(source, emb)| (*source, cosine_similarity(&probe, emb))).collect())
+}
+
+/// Cosine similarity between a WAV and one sample chosen by effective_voiceprint.
+/// Requests full-clip and VAD-trimmed embeddings; the gate decides on the trimmed one.
+pub fn owner_similarity(wav_path: &str, sample: &(VoiceSource, std::path::PathBuf)) -> Result<OwnerScore, String> {
+    let ref_emb = read_voiceprint(&sample.1)?;
+    let resp = extract_embedding_http_with_trimmed(wav_path, true)?;
+    let result = score_owner_embeddings(
+        &ref_emb,
+        &resp.embedding,
+        resp.embedding_trimmed.as_deref(),
+        resp.speech_s,
+        resp.trim_error,
+    )?;
+    eprintln!("[voice] speaker score ({} sample)={:.3}", sample.0.as_str(), result.score);
+    Ok(result)
+}
+
+/// A speaker's samples with when each was recorded.
+pub fn voiceprint_samples(name: &str) -> Result<Vec<SampleInfo>, String> {
+    validate_speaker_name(name)?;
+    Ok(voiceprint_paths(&voiceprints_dir(), name)
+        .into_iter()
+        .map(|(source, path)| SampleInfo { source, recorded_at: modified_at(&path) })
+        .collect())
 }
 
 /// Verify: extract embedding from WAV, compare with all enrolled.
@@ -824,14 +1137,10 @@ pub fn verify_speaker(wav_path: &str, threshold: Option<f32>) -> Result<VerifyRe
     for entry in std::fs::read_dir(&vp_dir).map_err(|e| format!("readdir: {}", e))? {
         let entry = entry.map_err(|e| format!("dirent: {}", e))?;
         let path = entry.path();
-        if path.extension().map_or(true, |e| e != "bin") {
+        // Both samples of a speaker count as that speaker.
+        let Some((name, _)) = speaker_of(&entry.file_name().to_string_lossy()) else {
             continue;
-        }
-        let name = path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
+        };
 
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
@@ -859,33 +1168,29 @@ pub fn verify_speaker(wav_path: &str, threshold: Option<f32>) -> Result<VerifyRe
 
 /// List enrolled speakers.
 pub fn list_speakers() -> Result<Vec<SpeakerInfo>, String> {
-    let vp_dir = voiceprints_dir();
+    list_speakers_in(&voiceprints_dir())
+}
+
+/// One entry per speaker, whichever samples it has; dated by the newest.
+fn list_speakers_in(vp_dir: &std::path::Path) -> Result<Vec<SpeakerInfo>, String> {
     if !vp_dir.exists() {
         return Ok(vec![]);
     }
-    let mut out = Vec::new();
-    for entry in std::fs::read_dir(&vp_dir).map_err(|e| format!("readdir: {}", e))? {
+    let mut out: Vec<SpeakerInfo> = Vec::new();
+    for entry in std::fs::read_dir(vp_dir).map_err(|e| format!("readdir: {}", e))? {
         let entry = entry.map_err(|e| format!("dirent: {}", e))?;
-        let path = entry.path();
-        if path.extension().map_or(true, |e| e != "bin") {
+        let Some((name, _)) = speaker_of(&entry.file_name().to_string_lossy()) else {
             continue;
+        };
+        let mtime = modified_at(&entry.path());
+        match out.iter_mut().find(|s| s.name == name) {
+            Some(known) => {
+                if mtime > known.enrolled_at {
+                    known.enrolled_at = mtime;
+                }
+            }
+            None => out.push(SpeakerInfo { name, enrolled_at: mtime }),
         }
-        let name = path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let mtime = std::fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .map(|t| {
-                let dt: chrono::DateTime<chrono::Utc> = t.into();
-                dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
-            })
-            .unwrap_or_default();
-        out.push(SpeakerInfo {
-            name,
-            enrolled_at: mtime,
-        });
     }
     Ok(out)
 }
@@ -904,18 +1209,37 @@ fn validate_speaker_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Remove an enrolled speaker.
+/// Remove an enrolled speaker: every sample it has.
 pub fn remove_speaker(name: &str) -> Result<(), String> {
+    remove_speaker_in(&voiceprints_dir(), name)
+}
+
+fn remove_speaker_in(base: &std::path::Path, name: &str) -> Result<(), String> {
+    remove_samples_in(base, name, &VoiceSource::ALL)
+}
+
+/// Remove one of a speaker's samples; checks then fall back as
+/// effective_voiceprint describes.
+pub fn remove_voiceprint_sample(name: &str, source: VoiceSource) -> Result<(), String> {
+    remove_samples_in(&voiceprints_dir(), name, &[source])
+}
+
+fn remove_samples_in(base: &std::path::Path, name: &str, sources: &[VoiceSource]) -> Result<(), String> {
     validate_speaker_name(name)?;
-    let base = voiceprints_dir();
-    let path = base.join(format!("{}.bin", name));
-    // Canonicalize both sides to ensure we stay inside voiceprints/
-    let canon = std::fs::canonicalize(&path).map_err(|e| format!("resolve: {}", e))?;
-    let base_canon = std::fs::canonicalize(&base).unwrap_or_else(|_| base.clone());
-    if !canon.starts_with(&base_canon) {
-        return Err("path escapes voiceprints directory".into());
+    let paths: Vec<_> = voiceprint_paths(base, name).into_iter().filter(|(s, _)| sources.contains(s)).collect();
+    if paths.is_empty() {
+        return Err(format!("resolve: no voiceprint for {}", name));
     }
-    std::fs::remove_file(&canon).map_err(|e| format!("remove: {}", e))
+    let base_canon = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+    for (_, path) in paths {
+        // Canonicalize both sides to ensure we stay inside voiceprints/
+        let canon = std::fs::canonicalize(&path).map_err(|e| format!("resolve: {}", e))?;
+        if !canon.starts_with(&base_canon) {
+            return Err("path escapes voiceprints directory".into());
+        }
+        std::fs::remove_file(&canon).map_err(|e| format!("remove: {}", e))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -932,6 +1256,33 @@ mod tests {
     fn rms(samples: &[i16]) -> f64 {
         let mid = &samples[samples.len() / 4..samples.len() * 3 / 4];
         (mid.iter().map(|&s| (s as f64).powi(2)).sum::<f64>() / mid.len() as f64).sqrt()
+    }
+
+    /// Review round 2: a switch while the KWS session opens must not leave
+    /// the old source's session listening on the new source.
+    #[test]
+    fn source_switch_during_open_undoes_the_start() {
+        let _t = crate::voice::remote::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let closed = std::cell::Cell::new(None);
+        let result = open_then_capture(
+            |source| {
+                crate::voice::remote::switch_source_for_test(source == VoiceSource::Desktop);
+                Ok(source)
+            },
+            || Ok("capture"),
+            |source, handle| closed.set(Some((*source, handle))),
+        );
+        let opened_on = if crate::voice::remote::is_online() { VoiceSource::Desktop } else { VoiceSource::Phone };
+        crate::voice::remote::switch_source_for_test(false);
+        assert!(result.unwrap_err().contains("switched"));
+        assert_eq!(closed.get(), Some((opened_on, Some("capture"))));
+
+        let result = open_then_capture(|source| Ok(source), || Ok("capture"), |_, _| panic!("closed without a switch"));
+        assert_eq!(result.unwrap(), (VoiceSource::Desktop, "capture"));
+
+        let result = open_then_capture(|source| Ok(source), || Err::<(), _>("busy".to_string()), |source, handle| closed.set(Some((*source, handle.map(|_| "capture")))));
+        assert_eq!(result.unwrap_err(), "busy");
+        assert_eq!(closed.get(), Some((VoiceSource::Desktop, None)));
     }
 
     #[test]
@@ -973,11 +1324,188 @@ mod tests {
     }
 
     #[test]
-    fn owner_similarity_rejects_invalid_or_missing_voiceprints() {
-        assert!(owner_similarity("/nonexistent.wav", "../etc").is_err());
-        assert!(owner_similarity("/nonexistent.wav", "").is_err());
+    fn owner_similarity_rejects_a_missing_sample() {
         // Must fail before reaching the embedding service.
-        assert!(owner_similarity("/nonexistent.wav", "zz_missing_owner_test_7f3a").is_err());
+        let gone = (VoiceSource::Desktop, std::path::PathBuf::from("/nonexistent/zz_missing_owner_test_7f3a.bin"));
+        assert!(owner_similarity("/nonexistent.wav", &gone).is_err());
+        assert!(owner_scores("/nonexistent.wav", "../etc").is_err());
+        assert!(owner_scores("/nonexistent.wav", "zz_missing_owner_test_7f3a").is_err());
+    }
+
+    #[test]
+    fn score_owner_embeddings_rejects_invalid_probe_and_ref() {
+        let valid = vec![1.0f32; EMBEDDING_DIM];
+
+        // Happy path: full + trimmed
+        let mut trimmed_vec = vec![1.0f32; EMBEDDING_DIM];
+        trimmed_vec[0] = -1.0;
+        let ok = score_owner_embeddings(&valid, &valid, Some(&trimmed_vec), Some(1.2), None).unwrap();
+        assert!((ok.score - 1.0).abs() < 1e-5);
+        assert!(ok.trimmed.unwrap() < 1.0);
+        assert_eq!(ok.speech_s, Some(1.2));
+        assert!(ok.trim_error.is_none());
+
+        // Invalid probe: NaN, +Inf, wrong dim, zero vector
+        let mut nan_emb = valid.clone();
+        nan_emb[3] = f32::NAN;
+        assert!(score_owner_embeddings(&valid, &nan_emb, None, None, None).is_err());
+
+        let mut inf_emb = valid.clone();
+        inf_emb[5] = f32::INFINITY;
+        assert!(score_owner_embeddings(&valid, &inf_emb, None, None, None).is_err());
+
+        let short_emb = vec![1.0f32; EMBEDDING_DIM - 1];
+        assert!(score_owner_embeddings(&valid, &short_emb, None, None, None).is_err());
+
+        let zero_emb = vec![0.0f32; EMBEDDING_DIM];
+        assert!(score_owner_embeddings(&valid, &zero_emb, None, None, None).is_err());
+
+        // Invalid ref: NaN, +Inf, wrong dim, zero vector
+        assert!(score_owner_embeddings(&nan_emb, &valid, None, None, None).is_err());
+        assert!(score_owner_embeddings(&inf_emb, &valid, None, None, None).is_err());
+        assert!(score_owner_embeddings(&short_emb, &valid, None, None, None).is_err());
+        assert!(score_owner_embeddings(&zero_emb, &valid, None, None, None).is_err());
+
+        // Invalid trimmed does NOT fail full score; records trim_error instead.
+        let degraded = score_owner_embeddings(&valid, &valid, Some(&nan_emb), Some(0.8), None).unwrap();
+        assert!((degraded.score - 1.0).abs() < 1e-5);
+        assert!(degraded.trimmed.is_none());
+        assert!(degraded.trim_error.as_deref().unwrap_or("").contains("non-finite"));
+    }
+
+    #[test]
+    fn read_voiceprint_rejects_non_finite_wrong_dim_and_zero_files() {
+        let dir = temp_voiceprints("validate-vp");
+        let write_f32 = |name: &str, vals: &[f32]| {
+            let p = dir.join(name);
+            let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+
+        let ok_path = write_f32("ok.bin", &vec![1.0f32; EMBEDDING_DIM]);
+        assert!(read_voiceprint(&ok_path).is_ok());
+
+        let mut nan_vals = vec![1.0f32; EMBEDDING_DIM];
+        nan_vals[0] = f32::NAN;
+        assert!(read_voiceprint(&write_f32("nan.bin", &nan_vals)).is_err());
+
+        let mut inf_vals = vec![1.0f32; EMBEDDING_DIM];
+        inf_vals[0] = f32::INFINITY;
+        assert!(read_voiceprint(&write_f32("inf.bin", &inf_vals)).is_err());
+
+        assert!(read_voiceprint(&write_f32("zero.bin", &vec![0.0f32; EMBEDDING_DIM])).is_err());
+        assert!(read_voiceprint(&write_f32("short.bin", &vec![1.0f32; 64])).is_err());
+
+        let bad_bytes = dir.join("odd.bin");
+        std::fs::write(&bad_bytes, b"123").unwrap();
+        assert!(read_voiceprint(&bad_bytes).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_voiceprints(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("pa-voiceprints-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn voiceprint_paths_cover_each_combination() {
+        let dir = temp_voiceprints("paths");
+        let desktop = dir.join("Me.bin");
+        let phone = dir.join("Me.phone.bin");
+        assert!(voiceprint_paths(&dir, "Me").is_empty());
+        std::fs::write(&desktop, b"x").unwrap();
+        assert_eq!(voiceprint_paths(&dir, "Me"), vec![(VoiceSource::Desktop, desktop.clone())]);
+        std::fs::write(&phone, b"x").unwrap();
+        assert_eq!(
+            voiceprint_paths(&dir, "Me"),
+            vec![(VoiceSource::Desktop, desktop.clone()), (VoiceSource::Phone, phone.clone())]
+        );
+        std::fs::remove_file(&desktop).unwrap();
+        assert_eq!(voiceprint_paths(&dir, "Me"), vec![(VoiceSource::Phone, phone)]);
+        assert!(voiceprint_paths(&dir, "Me.phone").is_empty(), "a sample is not a speaker");
+        assert!(voiceprint_paths(&dir, "../Me").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn effective_voiceprint_follows_the_audio_source() {
+        use VoiceSource::{Desktop, Phone};
+        let dir = temp_voiceprints("effective");
+        let desktop = dir.join("Me.bin");
+        let phone = dir.join("Me.phone.bin");
+        let d = Some((Desktop, desktop.clone()));
+        let p = Some((Phone, phone.clone()));
+        // (desktop sample, phone sample) -> (on the desktop, on the phone)
+        let cases = [
+            ((false, false), (None, None)),
+            ((true, false), (d.clone(), d.clone())),
+            ((false, true), (None, p.clone())),
+            ((true, true), (d.clone(), p.clone())),
+        ];
+        for ((has_desktop, has_phone), expected) in cases {
+            for (path, present) in [(&desktop, has_desktop), (&phone, has_phone)] {
+                let _ = std::fs::remove_file(path);
+                if present {
+                    std::fs::write(path, b"x").unwrap();
+                }
+            }
+            let got = (effective_voiceprint(&dir, "Me", Desktop), effective_voiceprint(&dir, "Me", Phone));
+            assert_eq!(got, expected, "desktop={has_desktop} phone={has_phone}");
+        }
+        assert_eq!(effective_voiceprint(&dir, "Me.phone", Desktop), None, "a sample is not a speaker");
+        assert_eq!(effective_voiceprint(&dir, "../Me", Phone), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phone_sample_is_part_of_its_speaker() {
+        let dir = temp_voiceprints("speakers");
+        for file in ["Me.bin", "Me.phone.bin", "Ann.phone.bin", "bad.name.bin", "notes.txt"] {
+            std::fs::write(dir.join(file), b"x").unwrap();
+        }
+        let mut names: Vec<String> = list_speakers_in(&dir).unwrap().into_iter().map(|s| s.name).collect();
+        names.sort();
+        assert_eq!(names, ["Ann", "Me"]);
+        assert_eq!(speaker_of("Me.phone.bin"), Some(("Me".into(), VoiceSource::Phone)));
+        assert_eq!(speaker_of("Me.bin"), Some(("Me".into(), VoiceSource::Desktop)));
+        assert_eq!(speaker_of("a.b.bin"), None);
+
+        remove_speaker_in(&dir, "Me").unwrap();
+        assert!(!dir.join("Me.bin").exists() && !dir.join("Me.phone.bin").exists());
+        assert!(dir.join("Ann.phone.bin").exists());
+        assert!(remove_speaker_in(&dir, "Me").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_one_sample_keeps_the_other() {
+        let dir = temp_voiceprints("remove-one");
+        for file in ["Me.bin", "Me.phone.bin", "Ann.phone.bin"] {
+            std::fs::write(dir.join(file), b"x").unwrap();
+        }
+        remove_samples_in(&dir, "Me", &[VoiceSource::Phone]).unwrap();
+        assert!(dir.join("Me.bin").exists() && !dir.join("Me.phone.bin").exists());
+        assert!(dir.join("Ann.phone.bin").exists());
+        assert!(remove_samples_in(&dir, "Me", &[VoiceSource::Phone]).is_err(), "already gone");
+        assert!(remove_samples_in(&dir, "../Me", &[VoiceSource::Desktop]).is_err());
+        assert!(remove_samples_in(&dir, "Me.phone", &[VoiceSource::Desktop]).is_err());
+        assert!(dir.join("Me.bin").exists());
+        assert_eq!(effective_voiceprint(&dir, "Me", VoiceSource::Phone), Some((VoiceSource::Desktop, dir.join("Me.bin"))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voice_source_serializes_to_two_fixed_values() {
+        assert_eq!(serde_json::to_value(VoiceSource::Desktop).unwrap(), "desktop");
+        assert_eq!(serde_json::to_value(VoiceSource::Phone).unwrap(), "phone");
+        for bad in ["\"tablet\"", "\"../x\"", "\"Phone\"", "\"\""] {
+            assert!(serde_json::from_str::<VoiceSource>(bad).is_err(), "{bad}");
+        }
+        assert_eq!(serde_json::from_str::<VoiceSource>("\"phone\"").unwrap(), VoiceSource::Phone);
     }
 
     #[test]

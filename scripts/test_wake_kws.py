@@ -7,7 +7,8 @@ from unittest.mock import Mock, patch
 import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src-tauri/resources'))
 import wake_kws
-from wake_kws import WakeError, WakeKws, pronounceable_text, split_word, validate_config
+from wake_kws import (WakeError, WakeKws, effective_voiceprint, pronounceable_text, split_word,
+                      validate_config, voiceprint_file)
 
 
 class FakeStream:
@@ -42,12 +43,49 @@ class WakeTests(unittest.TestCase):
         sid = self.kws.create(self.config())
         r = self.kws.feed(sid, np.ones(16000), 0)
         self.assertTrue(r['speaker_match'])
-        self.assertEqual(self.verify.call_args.args[1], 'Me')
+        self.assertEqual(self.verify.call_args.args[1:], ('Me', 'desktop'))
+
+    def test_voice_source_is_allowlisted_and_reaches_verify(self):
+        sid = self.kws.create(self.config(voice_source='phone'))
+        self.kws.feed(sid, np.ones(16000), 0)
+        self.assertEqual(self.verify.call_args.args[2], 'phone')
+        for bad in ['tablet', '', None, '../x']:
+            with self.subTest(source=bad), self.assertRaises(ValueError):
+                validate_config(self.config(voice_source=bad))
 
     def test_other_voice_is_rejected(self):
         self.verify.return_value = 0.2
         sid = self.kws.create(self.config())
         r = self.kws.feed(sid, np.ones(16000), 0)
+        self.assertTrue(r['keyword_match']); self.assertFalse(r['speaker_match'])
+
+    def fresh_stream_per_start(self):
+        # Each start offset gets a new stream that can decode once.
+        streams = []
+        def create():
+            streams.append(FakeStream()); self.model.ready = True
+            return streams[-1]
+        self.model.create_stream = create
+        return streams
+
+    def test_check_tries_start_offsets_until_one_hits(self):
+        streams = self.fresh_stream_per_start()
+        self.model.get_result = lambda stream: '桃子桃子' if len(streams) >= 2 else ''
+        r = self.kws.check(self.config(), np.ones(48000), [0, 160, 320])
+        self.assertTrue(r['keyword_match'] and r['speaker_match'])
+        self.assertEqual(r['start_ms'], 160)
+        self.assertFalse(self.kws.sessions)
+
+    def test_check_continues_after_a_voiceprint_rejection(self):
+        self.fresh_stream_per_start()
+        self.verify.side_effect = [0.1, 0.8]
+        r = self.kws.check(self.config(), np.ones(48000), [0, 160, 320])
+        self.assertEqual((r['start_ms'], r['speaker_match']), (160, True))
+
+    def test_check_reports_a_rejected_keyword_over_a_miss(self):
+        self.fresh_stream_per_start()
+        self.verify.return_value = 0.1
+        r = self.kws.check(self.config(), np.ones(48000), [0, 160])
         self.assertTrue(r['keyword_match']); self.assertFalse(r['speaker_match'])
 
     def test_anyone_mode_skips_identity(self):
@@ -113,6 +151,45 @@ class WakeTests(unittest.TestCase):
         self.assertEqual(cm.exception.code, 'voiceprint_missing')
 
 
+class VoiceprintTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+
+    def test_effective_sample_for_each_combination_and_source(self):
+        desktop, phone = self.dir / 'Me.bin', self.dir / 'Me.phone.bin'
+        # (desktop sample, phone sample) -> (on the desktop, on the phone)
+        cases = {(False, False): (None, None), (True, False): (desktop, desktop),
+                 (False, True): (None, phone), (True, True): (desktop, phone)}
+        for (has_desktop, has_phone), expected in cases.items():
+            for path, present in [(desktop, has_desktop), (phone, has_phone)]:
+                path.unlink(missing_ok=True)
+                if present:
+                    path.write_bytes(b'x')
+            with self.subTest(desktop=has_desktop, phone=has_phone):
+                self.assertEqual((effective_voiceprint(self.dir, 'Me', 'desktop'),
+                                  effective_voiceprint(self.dir, 'Me', 'phone')), expected)
+
+    def test_source_and_name_must_be_allowlisted(self):
+        self.assertEqual(voiceprint_file(self.dir, 'Me', 'phone'), self.dir / 'Me.phone.bin')
+        for name, source in [('Me', 'tablet'), ('Me', '../x'), ('Me', ''), ('../Me', 'desktop'), ('Me.phone', 'desktop')]:
+            with self.subTest(name=name, source=source):
+                self.assertIsNone(voiceprint_file(self.dir, name, source))
+        (self.dir / 'Me.phone.bin').write_bytes(b'x')
+        self.assertIsNone(effective_voiceprint(self.dir, 'Me.phone', 'desktop'), 'a sample is not a speaker')
+
+    def test_phone_sample_alone_enables_owner_wake_only_on_the_phone(self):
+        (self.dir / 'Me.phone.bin').write_bytes(b'x')
+        kws = WakeKws(self.dir, self.dir, Mock(return_value=0.8))
+        kws._model = Mock(return_value=FakeModel())
+        config = dict(phrase='桃子桃子', owner_only=True, speaker='Me')
+        self.assertTrue(kws.create(dict(config, voice_source='phone')))
+        with self.assertRaises(WakeError) as cm:
+            kws.create(config)
+        self.assertEqual(cm.exception.code, 'voiceprint_missing')
+
+
 class EngineTests(unittest.TestCase):
     def setUp(self):
         self.addCleanup(wake_kws._engine.clear)
@@ -143,15 +220,20 @@ class EngineTests(unittest.TestCase):
 
 class SplitTests(unittest.TestCase):
     WORDS = frozenset({'HEY', 'MIMI', 'KYU', 'MI', 'KU', 'JARVIS', 'BOT', 'Z', 'ORB', 'LAX',
-                       'A', 'B', 'AB', 'ABC', 'BCD', 'D'})
+                       'A', 'B', 'AB', 'ABC', 'BCD', 'D', 'POCK', 'Y'})
 
     def test_dictionary_words_are_kept(self):
         self.assertEqual(pronounceable_text('hey jarvis', self.WORDS), 'HEY JARVIS')
 
     def test_unknown_word_is_split(self):
         self.assertEqual(split_word('MIMIKYU', self.WORDS), ['MIMI', 'KYU'])
-        self.assertEqual(pronounceable_text('hey mimikyu', self.WORDS), 'HEY MIMI KYU')
-        self.assertEqual(pronounceable_text('嘿 jarvisbot', self.WORDS), '嘿 JARVIS BOT')
+        self.assertEqual(pronounceable_text('hey mimikyu', self.WORDS), 'HEY MIMI+KYU')
+        self.assertEqual(pronounceable_text('嘿 jarvisbot', self.WORDS), '嘿 JARVIS+BOT')
+
+    def test_split_pieces_stay_one_word(self):
+        self.assertEqual(pronounceable_text('hey pocky', self.WORDS), 'HEY POCK+Y')
+        # Typed apart by the user: still two words, so Y keeps its letter name.
+        self.assertEqual(pronounceable_text('hey pock y', self.WORDS), 'HEY POCK Y')
 
     def test_single_letter_pieces_are_avoided(self):
         # ABCDE+F is shorter but ends in a letter name; AB+CD+EF has none.
@@ -179,7 +261,7 @@ class SplitTests(unittest.TestCase):
         with patch.object(wake_kws, 'FILES', ['en.phone'] * 3), patch.dict(sys.modules, sherpa_onnx=FakeSherpa), \
                 patch.object(wake_kws, 'engine_error', return_value=None), patch.object(wake_kws, 'text2token', text2token):
             kws._model(dict(phrase='hey mimikyu', kws_threshold=0.25))
-        self.assertEqual(seen['text'], 'HEY MIMI KYU')
+        self.assertEqual(seen['text'], 'HEY MIMI+KYU')
         self.assertTrue(seen['keyword'].strip().endswith('@hey_mimikyu'))
 
 
@@ -203,6 +285,15 @@ class Text2TokenTests(unittest.TestCase):
         tokens, lexicon = self.files('HEY HH EY1\n', ['HH', 'EY1'])
         self.assertEqual(wake_kws.text2token('HEY QQQ', tokens, lexicon), [])
 
+    def test_final_y_after_consonant_reads_as_suffix(self):
+        tokens, lexicon = self.files('HEY HH EY1\nPOCK P AA1 K\nPA P AA1\nY W AY1\n',
+                                     ['HH', 'EY1', 'P', 'AA1', 'K', 'W', 'AY1', 'IY0'])
+        t2t = lambda text: ' '.join(wake_kws.text2token(text, tokens, lexicon))
+        self.assertEqual(t2t('HEY POCK+Y'), 'HH EY1 P AA1 K IY0')
+        self.assertEqual(t2t('HEY POCK Y'), 'HH EY1 P AA1 K W AY1')
+        self.assertEqual(t2t('HEY PA+Y'), 'HH EY1 P AA1 W AY1')
+        self.assertEqual(t2t('HEY POCK+QQ'), '')
+
     def test_token_missing_from_table_is_empty(self):
         tokens, lexicon = self.files('HEY HH EY1\n', ['HH'])
         self.assertEqual(wake_kws.text2token('HEY', tokens, lexicon), [])
@@ -213,6 +304,30 @@ class Text2TokenTests(unittest.TestCase):
         self.assertEqual(' '.join(wake_kws.text2token('你好小星', *args)), 'n ǐ h ǎo x iǎo x īng')
         self.assertEqual(' '.join(wake_kws.text2token('HELLO COMPUTER', *args)), 'HH AH0 L OW1 K AH0 M P Y UW1 T ER0')
         self.assertEqual(wake_kws.text2token('ZZQXJ', *args), [])
+        words = wake_kws._lexicon_words(args[1])
+        self.assertEqual(' '.join(wake_kws.text2token(pronounceable_text('hey pocky', words), *args)),
+                         'HH EY1 P AA1 K IY0')
+        self.assertEqual(' '.join(wake_kws.text2token(pronounceable_text('hey pock y', words), *args)),
+                         'HH EY1 P AA1 K W AY1')
+
+    def test_pronounce_reports_text_and_tokens(self):
+        d = Path(tempfile.mkdtemp())
+        (d / 'en.phone').write_text('HEY HH EY1\nMIMI M IY1 M IY0\nKYU K Y UW1\n', encoding='utf-8')
+        (d / 'tokens.txt').write_text(''.join(f'{t} {i}\n' for i, t in enumerate(
+            ['HH', 'EY1', 'M', 'IY1', 'IY0', 'K', 'Y', 'UW1'])), encoding='utf-8')
+        kws = WakeKws(tempfile.gettempdir(), tempfile.gettempdir(), Mock())
+        kws.path = d
+        with patch.object(wake_kws, 'FILES', ['en.phone', 'tokens.txt']):
+            self.assertEqual(kws.pronounce(' hey mimikyu '), dict(
+                text='HEY MIMI+KYU', tokens=['HH', 'EY1', 'M', 'IY1', 'M', 'IY0', 'K', 'Y', 'UW1']))
+            for phrase, code in [('  ', 'wake_phrase_empty'), ('hey 1', 'wake_phrase_invalid'),
+                                 ('hey qqq', 'wake_phrase_unpronounceable')]:
+                with self.subTest(phrase=phrase), self.assertRaises(WakeError) as cm: kws.pronounce(phrase)
+                self.assertEqual(cm.exception.code, code)
+        (d / 'tokens.txt').unlink()
+        with patch.object(wake_kws, 'FILES', ['en.phone', 'tokens.txt']), self.assertRaises(WakeError) as cm:
+            kws.pronounce('hey mimikyu')
+        self.assertEqual(cm.exception.code, 'wake_model_missing')
 
 
 if __name__ == '__main__': unittest.main()

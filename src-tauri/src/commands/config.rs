@@ -252,8 +252,6 @@ pub struct AppConfig {
     pub pause_tolerance_ms: u32,
     #[serde(default = "default_speech_rms_threshold")]
     pub speech_rms_threshold: f32,
-    #[serde(default = "default_barge_in_rms_threshold")]
-    pub barge_in_rms_threshold: f32,
     #[serde(default = "default_true")]
     pub barge_in_enabled: bool,
     pub skip_interrupt_confirmation: bool,
@@ -298,9 +296,6 @@ fn default_pause_tolerance_ms() -> u32 {
 
 fn default_speech_rms_threshold() -> f32 {
     0.015
-}
-fn default_barge_in_rms_threshold() -> f32 {
-    0.04
 }
 fn default_true() -> bool {
     true
@@ -351,7 +346,7 @@ pub(crate) fn default_avatar_bg_colors() -> BTreeMap<String, String> {
 }
 
 fn default_wake_word_threshold() -> f32 {
-    0.5
+    0.40
 }
 
 impl Default for AppConfig {
@@ -379,7 +374,6 @@ impl Default for AppConfig {
             silence_timeout_secs: 5,
             pause_tolerance_ms: default_pause_tolerance_ms(),
             speech_rms_threshold: default_speech_rms_threshold(),
-            barge_in_rms_threshold: default_barge_in_rms_threshold(),
             barge_in_enabled: true,
             skip_interrupt_confirmation: true,
             wake_word_enabled: false,
@@ -429,7 +423,6 @@ pub(crate) fn load_legacy_config(app: &AppHandle) -> AppConfig {
         silence_timeout_secs: store.get("silence_timeout_secs").and_then(|v| v.as_u64()).map(|n| n as u32).unwrap_or(default.silence_timeout_secs),
         pause_tolerance_ms: store.get("pause_tolerance_ms").and_then(|v| v.as_u64()).map(|n| n as u32).unwrap_or(default.pause_tolerance_ms),
         speech_rms_threshold: store.get("speech_rms_threshold").and_then(|v| v.as_f64()).map(|f| f as f32).unwrap_or(default.speech_rms_threshold),
-        barge_in_rms_threshold: store.get("barge_in_rms_threshold").and_then(|v| v.as_f64()).map(|f| f as f32).unwrap_or(default.barge_in_rms_threshold),
         barge_in_enabled: store.get("barge_in_enabled").and_then(|v| v.as_bool()).unwrap_or(default.barge_in_enabled),
         skip_interrupt_confirmation: store.get("skip_interrupt_confirmation").and_then(|v| v.as_bool()).unwrap_or(default.skip_interrupt_confirmation),
         wake_word_enabled: store.get("wake_word_enabled").and_then(|v| v.as_bool()).unwrap_or(default.wake_word_enabled),
@@ -585,7 +578,7 @@ pub fn open_settings_window(app: AppHandle) -> Result<(), String> {
         Err(error) => serde_json::json!({ "error": error }),
     };
     let bootstrap_json = serde_json::to_string(&bootstrap).map_err(|e| e.to_string())?;
-    WebviewWindowBuilder::new(&app, "settings", WebviewUrl::App("settings.html".into()))
+    let window = WebviewWindowBuilder::new(&app, "settings", WebviewUrl::App("settings.html".into()))
         .initialization_script(format!(
             "window.__PA_SETTINGS_BOOTSTRAP__ = {bootstrap_json};"
         ))
@@ -597,6 +590,9 @@ pub fn open_settings_window(app: AppHandle) -> Result<(), String> {
         .center()
         .build()
         .map_err(|e| e.to_string())?;
+    // build() only orders the window front within PA; set_focus() also
+    // activates the app, otherwise the first open lands behind other apps.
+    window.set_focus().map_err(|e| e.to_string())?;
     Ok(())
 }
 

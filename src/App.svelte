@@ -20,7 +20,7 @@
   import { settingsStore } from './lib/stores/settings';
   import { layoutStore } from './lib/stores/layout';
   import { onBackgroundSubagents, onSpeechDetected, onTurnEnd, onTurnStart, onTurnStep, refreshComputerStatus, settleSubagents } from './lib/stores/status';
-  import { STATUS_PHRASES, langFromVoice, detectLang, convLabels, convLabelsLang, type LangKey } from './lib/i18n';
+  import { STATUS_PHRASES, langFromVoice, detectLang, convLabelsLang, type LangKey } from './lib/i18n';
   import { wakeErrorMessage } from './lib/wakeErrors';
   import { createSetupSequencer, type SetupSnapshot } from './lib/voiceSetup';
   import { PRESET_AVATAR_IMAGE, PRESET_AVATAR_GIF } from './lib/avatarPresets';
@@ -30,6 +30,8 @@
 
   // ─── Drag (avatar only) ───
   function handleAvatarDragStart(e: MouseEvent) {
+    // Left button only: a right-click drag swallows the contextmenu (settings).
+    if (e.button !== 0) return;
     const target = e.target as HTMLElement;
     if (target.closest('button, input, select, [role="textbox"]')) return;
     appWindow?.startDragging();
@@ -78,7 +80,7 @@
         ttsEnabled: get(settingsStore).tts_enabled,
       });
     } catch (e) {
-      chatStore.setError(`请求未完成: ${e}`);
+      chatStore.setError(ui().requestFailed(String(e)));
       onTurnEnd();
       characterState.toIdle();
       spiritPhase = 0;
@@ -120,6 +122,8 @@
   let spiritPhase = 0;
   let audioLevel = 0;
   let audioLevelTimer: ReturnType<typeof setInterval> | null = null;
+  // Counts down how long the utterance being recorded may still run.
+  let utteranceTimer: ReturnType<typeof setInterval> | null = null;
   let firstStreamDelta = false;
   let lastSpeakingHadAudio = true;
   let avatarEmotion: string | null = null;
@@ -147,6 +151,7 @@
   // ─── Media skins: avatar content per state ───
   // Unset pictures fall back to the bundled presets; a custom static picture
   // without a custom animation keeps showing while thinking / speaking.
+  $: labels = convLabelsLang($settingsStore.ui_lang);
   $: avatarImage = $settingsStore.avatar_image ?? PRESET_AVATAR_IMAGE;
   $: avatarAnimation = $settingsStore.avatar_gif ?? $settingsStore.avatar_image ?? PRESET_AVATAR_GIF;
   $: mediaSkins = {
@@ -173,7 +178,8 @@
   let conversationCueEpoch = 0;
   let interruptedReply = false;
   // Hermes compacts the session context before some turns (can take a couple of minutes).
-  const COMPACTING_STEP = '🗜️ 正在整理之前的对话，可能要一两分钟…';
+  // Kept so the step can be removed even if ui_lang changed since it was added.
+  let compactingStep = '';
   let compactingThisTurn = false;
   // Long turns: after 45s with no sound, say "still working" (at most once per 90s).
   let lastSoundAt = 0;
@@ -271,7 +277,6 @@
         silenceTimeoutSecs: cfg.silence_timeout_secs,
         pauseToleranceMs: cfg.pause_tolerance_ms,
         speechRmsThreshold: cfg.speech_rms_threshold,
-        bargeInRmsThreshold: cfg.barge_in_rms_threshold,
         wakeWordThreshold: cfg.wake_word_threshold,
         bargeInEnabled: cfg.barge_in_enabled,
       })
@@ -280,13 +285,35 @@
           conversationActive = false;
           characterState.toIdle();
           islandMode = 'idle';
-          chatStore.setError(`连续对话启动失败: ${e}`);
+          chatStore.setError(ui().conversationStartFailed(String(e)));
         });
     });
   }
 
+  // Labels in the current UI language, read when the text is shown.
+  function ui() {
+    return convLabelsLang(get(settingsStore).ui_lang);
+  }
+
   function voiceListeningText(): string {
-    return `🎤 ${convLabels(get(settingsStore).tts_primary_voice).voiceListening}`;
+    return `🎤 ${ui().voiceListening}`;
+  }
+
+  function stopUtteranceCountdown() {
+    if (utteranceTimer) { clearInterval(utteranceTimer); utteranceTimer = null; }
+  }
+
+  // The backend sends the utterance anyway when this runs out.
+  function startUtteranceCountdown(maxMs: number) {
+    stopUtteranceCountdown();
+    const endAt = Date.now() + maxMs;
+    const tick = () => {
+      const left = Math.max(0, Math.ceil((endAt - Date.now()) / 1000));
+      chatStore.setVoiceStatus(`🎤 ${ui().voiceListeningLeft(left)}`);
+      if (left === 0) stopUtteranceCountdown();
+    };
+    tick();
+    utteranceTimer = setInterval(tick, 250);
   }
 
   function clearBridgeFallbackTimer() {
@@ -317,11 +344,11 @@
     enterThinkingVisuals();
     chatStore.clearThinkingSteps();
     chatStore.clearReasoning();
-    chatStore.addThinkingStep('🤔 正在思考...');
+    chatStore.addThinkingStep(ui().thinkingStep);
     cancelPendingStatusSpeech();
     pendingStatusSpeech = setTimeout(() => speakStatus({ kind: 'thinking' }), 250);
     bridgeFallbackTimer = setTimeout(() => {
-      stopBridgeThinking('暂时还没有收到 Hermes 回推');
+      stopBridgeThinking(ui().bridgeNoReply);
     }, 30000);
   }
 
@@ -347,7 +374,7 @@
     const text = typeof preview === 'string'
       ? preview.replace(/\s+/g, ' ').trim().replace(/(\.\.\.|…)$/, '')
       : '';
-    if (!text) return `🔧 查询 ${toolName}...`;
+    if (!text) return ui().toolStep(toolName);
     return `🔧 ${toolName}: ${[...text].slice(0, 60).join('')}...`;
   }
 
@@ -486,6 +513,7 @@
   async function armWakeListenerIfEnabled() {
     const s = get(settingsStore);
     if (!s.wake_word_enabled) return;
+    if (!appReady) return;
     const epoch = wakeEpoch;
     if (wakeArmInFlightEpoch === epoch) return;
     wakeArmInFlightEpoch = epoch;
@@ -698,7 +726,7 @@
         enterThinkingVisuals();
         chatStore.clearThinkingSteps();
         chatStore.clearReasoning();
-        chatStore.addThinkingStep('🤔 正在思考...');
+        chatStore.addThinkingStep(ui().thinkingStep);
         cancelPendingStatusSpeech();
         pendingStatusSpeech = setTimeout(() => speakStatus({ kind: 'thinking' }), 250);
         debugState('chat-thinking-start');
@@ -835,11 +863,12 @@
         if (e.payload) {
           if (compactingThisTurn) return;
           compactingThisTurn = true;
-          chatStore.addThinkingStep(COMPACTING_STEP);
+          compactingStep = ui().compactingStep;
+          chatStore.addThinkingStep(compactingStep);
           speakStatus({ kind: 'compacting' });
         } else {
           compactingThisTurn = false;
-          chatStore.removeThinkingStep(COMPACTING_STEP);
+          chatStore.removeThinkingStep(compactingStep);
         }
       }),
 
@@ -866,7 +895,7 @@
           chatStore.addThinkingStep(toolStepLabel(toolName, payload.preview));
           if (toolName) speakStatus({ kind: 'querying', name: toolName });
         } catch {
-          chatStore.addThinkingStep(`🔧 正在执行操作...`);
+          chatStore.addThinkingStep(ui().executingStep);
           speakStatus({ kind: 'executing' });
         }
       }),
@@ -932,20 +961,20 @@
           chatStore.addThinkingStep(toolStepLabel(toolName, payload.preview));
           if (toolName) speakStatus({ kind: 'querying', name: toolName });
         } catch {
-          chatStore.addThinkingStep("🔧 正在执行操作...");
+          chatStore.addThinkingStep(ui().executingStep);
           speakStatus({ kind: 'executing' });
         }
       }),
       listen('bridge-turn-finished', () => {
         debugState('bridge-turn-finished');
         if (bridgeThinkingActive) {
-          stopBridgeThinking('暂时还没有收到 Hermes 回推');
+          stopBridgeThinking(ui().bridgeNoReply);
         }
         autoCloseBreakConfirm();
       }),
       listen<string>('bridge-turn-error', (e) => {
         debugState('bridge-turn-error', { error: e.payload });
-        stopBridgeThinking(`Hermes 转发失败: ${e.payload}`);
+        stopBridgeThinking(ui().bridgeFailed(e.payload));
         autoCloseBreakConfirm();
       }),
 
@@ -954,7 +983,7 @@
         const cfg = get(settingsStore);
         const setupState = get(chatStore).voiceSetupState;
         if (setupState === 'installing' || setupState === 'error') {
-          chatStore.setError(convLabels(cfg.tts_primary_voice).voiceSetupNotReady);
+          chatStore.setError(ui().voiceSetupNotReady);
           return;
         }
         if (cfg.continuous_conversation) {
@@ -973,7 +1002,6 @@
             silenceTimeoutSecs: cfg.silence_timeout_secs,
             pauseToleranceMs: cfg.pause_tolerance_ms,
             speechRmsThreshold: cfg.speech_rms_threshold,
-            bargeInRmsThreshold: cfg.barge_in_rms_threshold,
         wakeWordThreshold: cfg.wake_word_threshold,
             bargeInEnabled: cfg.barge_in_enabled,
             singleShot: true,
@@ -982,7 +1010,7 @@
             conversationActive = false;
             characterState.toIdle();
             islandMode = 'idle';
-            chatStore.setError(`录音启动失败: ${e}`);
+            chatStore.setError(ui().recordStartFailed(String(e)));
           });
         });
       }),
@@ -1009,7 +1037,7 @@
           islandMode = 'idle';
           spiritPhase = 0;
           characterState.toIdle();
-          chatStore.setError(`录音停止失败: ${e}`);
+          chatStore.setError(ui().recordStopFailed(String(e)));
         });
       }),
       listen('voice-cancel', () => {
@@ -1036,7 +1064,7 @@
         } else {
           spiritPhase = 0;
           characterState.toIdle();
-          chatStore.setError('语音识别结果为空，请重试');
+          chatStore.setError(ui().sttEmpty);
           if (audioLevelTimer) { clearInterval(audioLevelTimer); audioLevelTimer = null; }
         }
       }),
@@ -1046,7 +1074,7 @@
         spiritPhase = 0;
         console.warn('[STT]', e.payload.error);
         chatStore.setSttText(null);
-        chatStore.setError(`语音识别失败: ${e.payload.error}`);
+        chatStore.setError(ui().sttFailed(e.payload.error));
         characterState.toIdle();
         if (audioLevelTimer) { clearInterval(audioLevelTimer); audioLevelTimer = null; }
       }),
@@ -1055,6 +1083,7 @@
       listen<string>('conversation-state', (e) => {
         const s = e.payload as 'listening' | 'transcribing' | 'speaking';
         debugState('conversation-state', { state: s });
+        stopUtteranceCountdown();
         if (!conversationActive) return;
         if (s === 'listening') {
           chatStore.setVoiceStatus(voiceListeningText());
@@ -1075,8 +1104,12 @@
           chatStore.setVoiceStatus(null);
         }
       }),
+      listen<number>('conv-utterance-start', (e) => {
+        if (conversationActive) startUtteranceCountdown(e.payload);
+      }),
       listen('conversation-ended', () => {
         debugState('conversation-ended');
+        stopUtteranceCountdown();
         conversationActive = false;
         ++conversationCueEpoch;
         promptAudio?.pause();
@@ -1136,7 +1169,11 @@
         try {
           // Explicit remote stop completes (or visibly fails) before accepting a
           // new command. Local generations/sink were already stopped in Rust.
-          if (interruptedReply) await invoke('discard_pending_turn');
+          // A failed remote cancel is shown by the backend (computer-control-error)
+          // and must not end the conversation: the user already stopped PA locally.
+          if (interruptedReply) {
+            try { await invoke('discard_pending_turn'); } catch (error) { console.error('[conversation] discard failed', error); }
+          }
           if (!conversationActive || epoch !== conversationCueEpoch) return;
           let acknowledged = false;
           await playReadyCue(async (readyDelayMs) => {
@@ -1294,6 +1331,12 @@
   // updates the main PA runtime without requiring a restart.
   let prevWakeEnabled = false;
   let unsubSettings: (() => void) | null = null;
+  // Set on app-ready. Before it, :8651 may still be a server left by an
+  // earlier PA that is about to be replaced: a listener opened there dies with
+  // it, so arming waits and app-ready arms instead.
+  let appReady = false;
+  // Own handle: setupListeners() replaces the `unlisten` array.
+  let unlistenAppReady: UnlistenFn | null = null;
 
   onMount(async () => {
 // 启动音效 + 窗口显示：后端所有服务就绪后才显示窗口并播放声效
@@ -1312,17 +1355,25 @@
       }
     };
     // 先查状态：如果后端已经 ready，直接播放；否则监听事件
-    const ready = await invoke<boolean>('is_app_ready');
-    if (ready) {
+    const onAppReady = (arm: boolean) => {
+      if (appReady) return;
+      appReady = true;
       playStartSound();
+      // Wake waits for this (see appReady). The arm at the end of onMount
+      // covers readiness found during mount, once settings are loaded.
+      if (arm) armWakeListenerIfEnabled();
+    };
+    if (await invoke<boolean>('is_app_ready')) {
+      onAppReady(false);
     } else {
-      listen('app-ready', () => {
-        playStartSound();
-        // stt-server is only now healthy. The arm at the end of onMount may
-        // have burned its retry budget before /kws/session could answer —
-        // first run installs the venv, which takes minutes.
-        armWakeListenerIfEnabled();
-      }).catch(console.error);
+      // app-ready is emitted once: subscribe first, then ask again, so an
+      // event fired before the subscription existed is not lost.
+      try {
+        unlistenAppReady = await listen('app-ready', () => onAppReady(true));
+      } catch (e) {
+        console.error(e);
+      }
+      if (await invoke<boolean>('is_app_ready')) onAppReady(false);
     }
     // Phone attached or left: Rust stopped wake on the old source; listen on the new one.
     listen('audio-source-changed', () => armWakeListenerIfEnabled()).catch(console.error);
@@ -1356,6 +1407,8 @@
   });
 
   onDestroy(() => {
+    unlistenAppReady?.();
+    stopUtteranceCountdown();
     if (idleWipeTimer) clearTimeout(idleWipeTimer);
     unlisten.forEach((fn) => fn());
     if (audioLevelTimer) clearInterval(audioLevelTimer);
@@ -1464,13 +1517,13 @@
   <!-- Accessibility guide overlay -->
   {#if showAccessibilityGuide}
     <div class="permission-guide" role="alert">
-      <p class="guide-title"><Icon name="alert-triangle" size={14} color="rgba(255, 200, 80, 0.95)" /> 需要辅助功能权限</p>
+      <p class="guide-title"><Icon name="alert-triangle" size={14} color="rgba(255, 200, 80, 0.95)" /> {labels.a11yTitle}</p>
       <p class="guide-body">
-        🍎 左上角苹果菜单 → 系统设置 → 隐私与安全性 → 辅助功能<br />
-        在右侧列表中找到 Pocket Agent 并打开开关，然后重启应用
+        {labels.a11yPath}<br />
+        {labels.a11yAction}
       </p>
       <button class="guide-btn" on:click={() => (showAccessibilityGuide = false)}>
-        我知道了
+        {labels.gotIt}
       </button>
     </div>
   {/if}

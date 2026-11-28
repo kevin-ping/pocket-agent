@@ -54,6 +54,7 @@ pub const UI_EVENTS: &[&str] = &[
     "chat-status-audio-playing", "chat-stream", "chat-stream-end", "chat-stream-error",
     "chat-thinking", "chat-thinking-start", "chat-tool-call", "computer-approval",
     "computer-approval-clear", "computer-control-error", "conv-speech-detected",
+    "conv-utterance-start",
     "conversation-barge-in", "conversation-ended", "conversation-ready-prompt",
     "conversation-state", "fn-key-down", "fn-key-up", "settings-changed", "stt-error",
     "stt-result", "subagent-delivered", "venv-setup-done", "venv-setup-error",
@@ -463,12 +464,11 @@ async fn dispatch(app: &AppHandle, client: u64, cmd: &str, a: &Value) -> Result<
         }
         "start_continuous_conversation" => {
             let app = app.clone();
-            let (t, p, s, single, b, w, barge) = (
+            let (t, p, s, single, w, barge) = (
                 arg(a, "silenceTimeoutSecs")?, arg(a, "pauseToleranceMs")?, arg(a, "speechRmsThreshold")?,
-                arg(a, "singleShot")?, arg(a, "bargeInRmsThreshold")?, arg(a, "wakeWordThreshold")?,
-                arg(a, "bargeInEnabled")?,
+                arg(a, "singleShot")?, arg(a, "wakeWordThreshold")?, arg(a, "bargeInEnabled")?,
             );
-            ok(blocking(move || voice::start_continuous_conversation(app, t, p, s, single, b, w, barge)).await??)
+            ok(blocking(move || voice::start_continuous_conversation(app, t, p, s, single, w, barge)).await??)
         }
         "stop_continuous_conversation" => ok(blocking(voice::stop_continuous_conversation).await??),
         "start_wake_word_listening" => ok(voice::start_wake_word_listening(
@@ -1274,7 +1274,9 @@ mod tests {
         for cmd in ["quit_app", "open_settings_window", "save_window_position", "save_config",
                     "open_chat_history", "save_settings_page_config", "install_wake_model",
                     "remove_speaker", "start_enroll_recording", "update_hotkey",
-                    "start_pairing", "cancel_pairing", "list_paired_phones", "remove_paired_phone"] {
+                    "start_pairing", "cancel_pairing", "list_paired_phones", "remove_paired_phone",
+                    "voiceprint_samples", "audio_source_is_phone", "record_phone_clip", "test_voiceprint",
+                    "remove_voiceprint_sample"] {
             assert!(!UI_COMMANDS.contains(&cmd), "{cmd} must not be reachable from /ui");
         }
     }

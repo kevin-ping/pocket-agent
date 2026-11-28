@@ -8,7 +8,7 @@
 
 > A minimal desktop AI voice companion that lives on your screen — press a key, speak, get things done.
 >
-> **v0.3.2** — see [releases/0.3.2.md](releases/0.3.2.md) for changelog
+> **v0.3.3** — see [releases/0.3.3.md](releases/0.3.3.md) for changelog
 
 Pocket Agent is a compact desktop widget built with **Tauri 2 + Svelte 5 + Rust**. It connects to a local [Hermes](https://github.com/nousresearch/hermes) agent gateway via SSE streaming for real-time voice conversations with an LLM. Think of it as a desktop pet that actually helps.
 
@@ -105,9 +105,10 @@ that keeps Whisper, Silero VAD, the speaker model and the KWS model loaded:
 | Endpoint | Purpose |
 |---|---|
 | `POST /transcribe` | Whisper transcription (VAD short-circuits silent audio to avoid hallucination) |
-| `POST /vad`, `POST /vad/check` | Silero VAD — speech present? used by the barge-in confirmation gate |
+| `POST /vad`, `POST /vad/check` | Silero VAD — speech present? used to end a hotkey recording after you stop talking |
 | `POST /speaker/embed`, `/speaker/enroll`, `/speaker/train` | voiceprint enrollment and matching |
-| `GET /kws/status`, `POST /kws/install`, `/kws/session`, `/kws/audio/{sid}`, `/kws/check` | sherpa-onnx keyword spotting for the wake word |
+| `GET /kws/status`, `POST /kws/install`, `/kws/session`, `/kws/audio/{sid}`, `/kws/check` | sherpa-onnx keyword spotting for the wake word. `/kws/check` checks one clip; its optional `starts_ms` (1-8 comma-separated offsets, 0-2500 ms) decodes the clip from each start and returns the first full match, with `start_ms` |
+| `GET /kws/pronounce?phrase=…` | What the wake detector would listen for (`text`, `tokens`); read-only |
 | `GET /health` | liveness |
 
 If the HTTP path fails, transcription falls back to a one-shot subprocess, so dictation keeps
@@ -125,7 +126,7 @@ With the wake word enabled there is a second entry point that needs no keypress:
 always-on mic → sherpa-onnx KWS (wake phrase)
               → [optional] speaker verification (owner-only)
               → conversation turn loop (silence timeout ends each turn)
-              → barge-in: sustained RMS + Silero VAD confirmation interrupts TTS
+              → barge-in: wake phrase (+ voiceprint) heard while PA speaks interrupts TTS
 ```
 
 ---
@@ -143,7 +144,7 @@ always-on mic → sherpa-onnx KWS (wake phrase)
 - **Local + SSH hotkey parity** — fn/globe and modifier hotkeys behave consistently whether PA is launched locally or from an SSH session
 - **Wake word (hands-free)** — always-on sherpa-onnx keyword spotting, optionally gated by speaker verification so only your voice triggers it
 - **Continuous conversation** — turn loop with silence-based turn ending; no keypress per utterance
-- **Barge-in** — talk over the assistant to interrupt it; a Silero VAD confirmation gate rejects non-speech noise
+- **Barge-in** — say the wake phrase while the assistant is speaking to interrupt it; other talk and noise do not cut it off
 - **Resident voice service** — Whisper / VAD / speaker / KWS models stay loaded on `:8651`, with a subprocess fallback if it is unreachable
 - **On-demand desktop interaction** — Hermes decides per request whether to act in your visible browser/app via `computer_use`, retrieve in the background, or just talk
 - **Settings center** — SQLite-backed settings UI in its own window
@@ -446,7 +447,7 @@ Check each layer before moving on; when one fails, the layers below it are not w
 2. **Dictation** — press the hotkey shown in the chat panel (default `RightShift`), speak, press it again; your words appear and are sent.
 3. **TTS** — the reply is spoken (Voice Output is on in Settings).
 4. **Interrupt** — while PA is speaking, press the hotkey: playback stops at once and recording starts. `Escape` during recording cancels it.
-5. *(Optional)* **Wake word and voiceprint** — enable and enroll in Settings → Voice (see [Wake-Word Configuration](#wake-word-configuration)).
+5. *(Optional)* **Wake word and voiceprint** — enable it in Settings → Wake word and record your voice in Settings → Voiceprint (see [Wake-Word Configuration](#wake-word-configuration)).
 6. *(Optional)* **Computer tools** — see [docs/computer-interaction.md](docs/computer-interaction.md).
 
 If Accessibility was denied initially, re-enable it and restart the app. If local dev hotkeys still do nothing after that, check the terminal app's Input Monitoring permission before debugging the code.
@@ -495,18 +496,23 @@ Configured in **Settings → Voice** (not via `.env`):
 - **Wake phrase** — the keyword the spotter listens for
 - **KWS threshold** (`wake_kws_threshold`) — keyword match confidence; raise it if the phrase fires on similar-sounding speech
 - **Owner only** (`wake_owner_only`) — when on, a keyword hit must also pass speaker verification against your enrolled voiceprint
-- **Speaker threshold** (`wake_word_threshold`) — how close the voice must match the enrolled voiceprint
 
-Voiceprint enrollment and the KWS model download are driven from the same settings page; they call the resident voice service's `/speaker/*` and `/kws/*` endpoints.
+The KWS model download is driven from the same settings page; it calls the resident voice service's `/kws/*` endpoints.
 
-English words missing from the model's pronunciation dictionary are split into dictionary words for pronunciation only (for example `hey mimikyu` is pronounced as `hey mimi kyu`); the saved phrase is unchanged. If wake cannot start (empty or unpronounceable phrase, missing voiceprint, unsupported macOS), the other settings are still saved and the settings page explains what to fix.
+Voiceprints have their own page, **Settings → Voiceprint**:
+
+- **Samples** — the computer microphone (`voiceprints/{name}.bin`) and, optionally, the mobile device microphone (`voiceprints/{name}.phone.bin`, recorded from the computer's settings page while the mobile device is the audio source; it can be deleted). Wake, interruption and owner-only conversation compare with one sample chosen by the current audio source: on the computer the computer sample; on a mobile device its own sample if present, otherwise the computer sample. When that sample is missing they refuse (fail closed). Enrollment calls `/speaker/enroll` with `source=desktop|phone`.
+- **Speaker threshold** (`wake_word_threshold`) — how close the voice must match; shared by wake, interruption and owner-only conversation
+- **Test my voice** — records 4 seconds on the current audio source and shows the score for each sample, which sample a real check would use, and whether it passes on that one
+
+English words missing from the model's pronunciation dictionary are split into dictionary words for pronunciation only (for example `hey mimikyu` is pronounced as `hey mimi-kyu`); the saved phrase is unchanged. A final `y` after a consonant is read as "-ee" rather than the letter name (`hey pocky` → `hey pock-y`, "pock-ee"). The settings page shows what the detector actually listens for under the wake phrase box. If wake cannot start (empty or unpronounceable phrase, missing voiceprint, unsupported macOS), the other settings are still saved and the settings page explains what to fix.
 
 ### Continuous Conversation
 
 After a wake word (or hotkey), Pocket Agent can stay in a conversation turn loop instead of requiring a press per utterance:
 
 - **Silence timeout** (`silence_timeout_secs`) — how long a pause ends your turn
-- **Barge-in** (`barge_in_enabled`, `barge_in_rms_threshold`) — speak over the assistant to interrupt it. A sustained RMS level arms the interrupt, and a **Silero VAD** second opinion confirms it is speech and not a door slam or keyboard noise. Interrupting a conversation turn additionally requires the wake word, so background talk does not cut the assistant off.
+- **Barge-in** (`barge_in_enabled`) — say the wake phrase while the assistant is speaking to interrupt it. Every 0.8 s the last 3 s of microphone audio is checked with `/kws/check` from eight start points (0-2240 ms), because over PA's own voice the keyword spotter mostly fires only when the clip starts shortly before the phrase; the voiceprint check applies as for wake. There is no echo cancellation. Each check, error and a per-reply summary go to `~/.pocket-agent/logs/barge-in.log`.
 
 Settings persist in a local **SQLite** database under `~/.pocket-agent/` (see `src-tauri/src/commands/settings_repository.rs`).
 
